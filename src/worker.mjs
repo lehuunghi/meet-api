@@ -122,7 +122,9 @@ async function admin(request, env, path) {
   }
   if (request.method !== "PUT") return error(405, "Method not allowed");
   const input = await jsonBody(request);
-  const recording = validateSettings(input);
+  const recording = site && input.recording === undefined
+    ? (await unseal(site.sealed_config, site.id, env.SITE_CONFIG_KEY)).recording
+    : validateSettings(input);
   if (!identifierPattern.test(input.appId ?? "") || !secretValue(input.appSecret) || !recording ||
       (input.enabled !== undefined && typeof input.enabled !== "boolean")) return error(400, "Invalid site configuration");
   if (site && site.app_id !== input.appId && !(input.replaceApp === true && !site.enabled && input.enabled === false)) {
@@ -131,11 +133,12 @@ async function admin(request, env, path) {
   const id = site?.id ?? crypto.randomUUID().replaceAll("-", "");
   const sealed = await seal({ appSecret: input.appSecret, recording }, id, env.SITE_CONFIG_KEY);
   const bucket = recording.storage ? recording.storage.account + "/" + recording.storage.bucket : null;
-  const enabled = input.enabled === false ? 0 : 1;
+  const enabled = input.enabled === undefined ? (site?.enabled ?? 1) : Number(input.enabled);
   try {
     if (site) {
-      await env.DB.prepare("UPDATE sites SET app_id = ?, sealed_config = ?, r2_namespace = ?, enabled = ?, revision = revision + 1 WHERE id = ?")
-        .bind(input.appId, sealed, bucket, enabled, id).run();
+      const changed = await env.DB.prepare("UPDATE sites SET app_id = ?, sealed_config = ?, r2_namespace = ?, enabled = ?, revision = revision + 1 WHERE id = ? AND revision = ?")
+        .bind(input.appId, sealed, bucket, enabled, id, site.revision).run();
+      if (!changed.meta.changes) return error(409, "Website configuration changed; retry with current settings");
     } else {
       await env.DB.prepare("INSERT INTO sites (id, domain, app_id, r2_namespace, sealed_config, enabled) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(id, domain, input.appId, bucket, sealed, enabled).run();

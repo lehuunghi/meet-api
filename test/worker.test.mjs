@@ -123,3 +123,19 @@ test("a replacement Worker restores a website and preserves its connection", asy
   assert.equal((await replacement.call(base + "/restore", "POST", adminToken, snapshot)).status, 409);
   assert.equal((await replacement.call("/v1/config", "GET", token, undefined, id)).status, 200);
 });
+
+test("a disabled site stays disabled when rotating keys and requires explicit SFU replacement", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const current = { appId: "alpha", appSecret: providerSecret };
+  const replacement = { ...current, appId: "beta", replaceApp: true, enabled: false };
+  assert.equal((await worker.admin("school1.edu.vn", current)).status, 201);
+  assert.equal((await worker.admin("school1.edu.vn", replacement)).status, 409);
+  assert.equal((await worker.admin("school1.edu.vn", { ...current, enabled: false })).status, 200);
+  assert.equal((await worker.admin("school1.edu.vn", current)).status, 200);
+  assert.equal((await worker.admin("school1.edu.vn", replacement)).status, 200);
+  const status = await worker.call("/v1/admin/sites/school1.edu.vn", "GET", adminToken);
+  const site = await status.json();
+  assert.equal(site.appId, "beta");
+  assert.equal(site.enabled, false);
+});
