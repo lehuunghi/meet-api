@@ -1,5 +1,5 @@
 import { error, json, jsonBody, limitedBody } from "./http.mjs";
-import { seal } from "./security.mjs";
+import { installationSecret, seal } from "./security.mjs";
 import { localDate } from "./dates.mjs";
 
 const partSize = 8 * 1024 * 1024;
@@ -11,7 +11,7 @@ const validName = /^[0-9]{14}-[0-9a-f]{32}\.(?:json|tar\.gz\.age)$/;
 const backupName = suffix => new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14) + "-" + id() + suffix;
 
 export async function siteSnapshot(site, env) {
-  return { version: 1, domain: site.domain, snapshot: await seal(site, "backup:" + site.domain, env.SITE_CONFIG_KEY) };
+  return { version: 1, domain: site.domain, snapshot: await seal(site, "backup:" + site.domain, await installationSecret(env, "SITE_CONFIG_KEY")) };
 }
 
 async function saveConfigBackup(env, site) {

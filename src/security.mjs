@@ -19,6 +19,14 @@ export async function hash(value) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
 }
 
+export async function installationSecret(env, name) {
+  if (env[name] !== undefined) return env[name];
+  if (!credentialPattern.test(env.MEET_SETUP_KEY ?? "")) return "";
+  const secret = Uint8Array.from(env.MEET_SETUP_KEY.match(/../g), byte => parseInt(byte, 16));
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode("meet-api-installation:" + name))));
+}
+
 export function equal(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   let mismatch = 0;

@@ -1,0 +1,3 @@
+# Replace with a unique random key: openssl rand -hex 32
+# Save the key separately for recovering encrypted backups.
+MEET_SETUP_KEY=

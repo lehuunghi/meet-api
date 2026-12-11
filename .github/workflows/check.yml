@@ -15,6 +15,9 @@ jobs:
         with:
           node-version: 24
       - run: npm test
+      - run: npm ci
+      - name: Kiểm tra gói Cloudflare
+        run: npx --no-install wrangler deploy --dry-run --config wrangler.json --outdir dist/worker
       - run: |
           for script in install/*.sh scripts/*.sh; do bash -n "$script" || exit; done
           python3 -m py_compile install/sync.py install/backup.py scripts/prepare-runtime.py

@@ -1,0 +1,19 @@
+{
+  "name": "meet-api",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-11-12",
+  "preview_urls": false,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "meet-api",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "BACKUPS", "bucket_name": "meet-api-backups" }
+  ],
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "vars": { "BACKUP_BUCKET_NAME": "meet-api-backups" }
+}

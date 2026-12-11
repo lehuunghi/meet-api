@@ -2,6 +2,28 @@
   "name": "meet-api",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test test/*.test.mjs", "check": "node --check src/worker.mjs" },
-  "engines": { "node": ">=24" }
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/worker.mjs",
+    "deploy": "node scripts/deploy-template.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "cloudflare": {
+    "bindings": {
+      "MEET_SETUP_KEY": {
+        "description": "Tạo mã ngẫu nhiên bằng `openssl rand -hex 32`. Dùng mã này để tạo tài khoản quản trị lần đầu và giữ lại để khôi phục bản sao lưu."
+      },
+      "DB": {
+        "description": "Cơ sở dữ liệu quản trị Meet API."
+      },
+      "BACKUPS": {
+        "description": "Kho R2 riêng tư cho các bản sao lưu website."
+      }
+    }
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
 }

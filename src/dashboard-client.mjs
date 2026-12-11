@@ -1,4 +1,5 @@
-export function startDashboard() {
+// Keep the browser script as source text so Wrangler cannot inject Worker helpers into it.
+export const dashboardScript = String.raw`(function startDashboard() {
   const byId = id => document.getElementById(id);
   const editor = byId("editor");
   const form = byId("dialog-form");
@@ -308,6 +309,7 @@ export function startDashboard() {
 
   async function signedIn(user) {
     state.user = user;
+    byId("first-setup").hidden = true;
     byId("sign-in").hidden = true;
     byId("header-actions").hidden = false;
     byId("nav").hidden = user.mustChange;
@@ -350,5 +352,31 @@ export function startDashboard() {
       say(byId("sign-in").hidden ? "main-feedback" : "login-feedback", error.message);
     } finally { button.disabled = false; }
   });
-  api("/v1/admin/session/me").then(signedIn).catch(() => { byId("sign-in").hidden = false; });
-}
+  byId("setup-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const setup = event.currentTarget;
+    const button = setup.querySelector("button");
+    button.disabled = true;
+    say("setup-feedback");
+    try {
+      const { username } = await api("/v1/admin/setup", "POST", Object.fromEntries(new FormData(setup)));
+      setup.reset();
+      byId("first-setup").hidden = true;
+      byId("sign-in").hidden = false;
+      const form = byId("login-form");
+      form.elements.username.value = username;
+      form.elements.password.focus();
+      say("login-feedback", "Đã tạo tài khoản quản trị. Hãy đăng nhập.", true);
+    } catch (error) {
+      say("setup-feedback", error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  api("/v1/admin/session/me").then(signedIn).catch(async () => {
+    const { available } = await api("/v1/admin/setup").catch(() => ({ available: false }));
+    byId("first-setup").hidden = !available;
+    byId("sign-in").hidden = available;
+  });
+})();
+`;

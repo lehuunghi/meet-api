@@ -207,6 +207,39 @@ test("admins use secure sessions and operators must change temporary passwords",
   assert.doesNotThrow(() => new Script(script));
 });
 
+test("Deploy to Cloudflare setup key creates one admin and preserves encrypted backups", async t => {
+  const worker = createTestWorker();
+  const restored = createTestWorker();
+  t.after(() => { worker.sqlite.close(); restored.sqlite.close(); });
+  const key = "f".repeat(64);
+  for (const current of [worker, restored]) {
+    delete current.env.AUTH_PEPPER;
+    delete current.env.SITE_CONFIG_KEY;
+    current.env.MEET_SETUP_KEY = key;
+  }
+  const path = "/v1/admin/setup";
+  const sameOrigin = { Origin: "https://meet.example.org" };
+  const password = "first-account-secure-password";
+  const bootstrap = (username, secret, headers = sameOrigin) =>
+    worker.call(path, "POST", "", { username, password, key: secret }, "", headers);
+  assert.equal((await (await worker.call(path, "GET", "")).json()).available, true);
+  assert.equal((await bootstrap("admin", key, {})).status, 403);
+  assert.equal((await bootstrap("admin", token)).status, 403);
+  const concurrent = await Promise.all([bootstrap("admin", key), bootstrap("second", key)]);
+  assert.deepEqual(concurrent.map(r => r.status).sort(), [201, 409]);
+  assert.equal((await (await worker.call(path, "GET", "")).json()).available, false);
+  const { username } = await concurrent.find(r => r.status === 201).json();
+  const login = await worker.call("/v1/admin/session/login", "POST", "", { username, password }, "", sameOrigin);
+  assert.equal(login.status, 200);
+  const site = "/v1/admin/sites/school1.edu.vn";
+  assert.equal((await worker.admin("school1.edu.vn", { appId: "alpha", appSecret: providerSecret })).status, 201);
+  const backup = await (await worker.call(site + "/backup", "GET", adminToken)).json();
+  assert.equal((await restored.call(site + "/restore", "POST", adminToken, backup)).status, 201);
+  const config = await restored.call(site, "GET", adminToken);
+  assert.equal(config.status, 200);
+  assert.equal((await config.json()).appId, "alpha");
+});
+
 function testR2() {
   const objects = new Map();
   const uploads = new Map();

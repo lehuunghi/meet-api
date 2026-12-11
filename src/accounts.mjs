@@ -1,5 +1,5 @@
 import { bearer, error, json, jsonBody, sameOrigin } from "./http.mjs";
-import { credentialPattern, equal, hash } from "./security.mjs";
+import { credentialPattern, equal, hash, installationSecret } from "./security.mjs";
 
 const cookieName = "__Host-meet-session";
 const sessionTime = 12 * 60 * 60;
@@ -14,8 +14,9 @@ const viewUser = user => ({ username: user.username, role: user.role, enabled: !
 const sessionCookie = (token, age) => `${cookieName}=${token}; Max-Age=${age}; Path=/; Secure; HttpOnly; SameSite=Strict`;
 
 async function passwordHash(password, env, salt = randomToken()) {
-  if (!credentialPattern.test(env.AUTH_PEPPER ?? "")) throw new Error("Invalid AUTH_PEPPER");
-  const key = await crypto.subtle.importKey("raw", encoder.encode(env.AUTH_PEPPER),
+  const pepper = await installationSecret(env, "AUTH_PEPPER");
+  if (!credentialPattern.test(pepper)) throw new Error("Invalid AUTH_PEPPER");
+  const key = await crypto.subtle.importKey("raw", encoder.encode(pepper),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const prehash = await crypto.subtle.sign("HMAC", key, encoder.encode("meet-admin-password:" + password));
   const material = await crypto.subtle.importKey("raw", prehash, "PBKDF2", false, ["deriveBits"]);
@@ -83,7 +84,27 @@ async function login(request, env) {
   return json(viewUser(user), 200, { "Set-Cookie": session });
 }
 
+async function firstAdmin(request, env) {
+  const key = env.MEET_SETUP_KEY ?? "";
+  const available = credentialPattern.test(key) &&
+    !await env.DB.prepare("SELECT username FROM admin_users WHERE role = 'admin' LIMIT 1").first();
+  if (request.method === "GET") return json({ available });
+  if (request.method !== "POST") return error(405, "Phương thức không hỗ trợ.");
+  if (!sameOrigin(request)) return error(403, "Mở trang quản trị để khởi tạo.");
+  if (!available) return error(409, "Trang khởi tạo đã đóng.");
+  const input = await jsonBody(request, 2048);
+  if (!equal(input.key, key)) return error(403, "Mã khởi tạo chưa đúng.");
+  const username = usernameOf(input.username);
+  if (!username || !validPassword(input.password)) return error(400, "Tên đăng nhập hoặc mật khẩu chưa hợp lệ.");
+  const result = await env.DB.prepare(`INSERT INTO admin_users (username, password, role, created_at)
+    SELECT ?, ?, 'admin', ? WHERE NOT EXISTS (SELECT 1 FROM admin_users WHERE role = 'admin')
+    ON CONFLICT(username) DO NOTHING`).bind(username, await passwordHash(input.password, env), now()).run();
+  if (!result.meta.changes) return error(409, "Trang khởi tạo đã đóng hoặc tên đăng nhập đã được dùng.");
+  return json({ username }, 201);
+}
+
 export async function accounts(request, env, path) {
+  if (path === "/v1/admin/setup") return firstAdmin(request, env);
   if (path === "/v1/admin/session/login" && request.method === "POST") return login(request, env);
   const person = await adminIdentity(request, env, {
     allowToken: path.startsWith("/v1/admin/accounts"),

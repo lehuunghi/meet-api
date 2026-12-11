@@ -1,4 +1,4 @@
-import { startDashboard } from "./dashboard-client.mjs";
+import { dashboardScript } from "./dashboard-client.mjs";
 import { dashboardStyles } from "./dashboard-style.mjs";
 
 const html = `<!doctype html>
@@ -26,6 +26,16 @@ const html = `<!doctype html>
   </div>
 </header>
 <main>
+  <section id="first-setup" class="login" hidden aria-labelledby="first-setup-title">
+    <h1 id="first-setup-title">Tạo quản trị viên đầu tiên</h1>
+    <form id="setup-form">
+      <label>Mã MEET_SETUP_KEY<input name="key" type="password" autocomplete="off" required minlength="64" maxlength="64"></label>
+      <label>Tên đăng nhập<input name="username" value="admin" autocomplete="username" minlength="3" maxlength="64" required></label>
+      <label>Mật khẩu quản trị<input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+      <p class="feedback" id="setup-feedback" role="status"></p>
+      <button class="primary">Tạo tài khoản</button>
+    </form>
+  </section>
   <section id="sign-in" class="login" hidden aria-labelledby="sign-in-title">
     <h1 id="sign-in-title">Đăng nhập quản trị</h1>
     <form id="login-form">
@@ -80,7 +90,7 @@ const html = `<!doctype html>
 export function serveDashboard(path) {
   if (path === "/") return new Response(null, { status: 302, headers: { Location: "/admin" } });
   const asset = path === "/admin" ? [html, "text/html;charset=UTF-8"] :
-    path === "/admin/app.js" ? [`(${startDashboard.toString()})();`, "text/javascript;charset=UTF-8"] :
+    path === "/admin/app.js" ? [dashboardScript, "text/javascript;charset=UTF-8"] :
     path === "/admin/style.css" ? [dashboardStyles, "text/css;charset=UTF-8"] : null;
   if (!asset) return null;
   return new Response(asset[0], { headers: {

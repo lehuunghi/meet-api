@@ -1,4 +1,4 @@
-import { credentialPattern, equal, hash, identifierPattern, normalizeDomain, seal, unseal } from "./security.mjs";
+import { credentialPattern, equal, hash, identifierPattern, installationSecret, normalizeDomain, seal, unseal } from "./security.mjs";
 import { bearer, error, json, jsonBody, limitedBody } from "./http.mjs";
 import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
@@ -82,7 +82,7 @@ async function admin(request, env, path) {
     }
     let restored;
     try {
-      restored = await unseal(backup.snapshot, "backup:" + domain, env.SITE_CONFIG_KEY);
+      restored = await unseal(backup.snapshot, "backup:" + domain, await installationSecret(env, "SITE_CONFIG_KEY"));
     } catch {
       return error(400, "Cannot authenticate site backup");
     }
@@ -101,7 +101,7 @@ async function admin(request, env, path) {
   if (path !== "/v1/admin/sites/" + domain) return error(404, "Not found");
   if (request.method === "GET") {
     if (!site) return error(404, "Website not found");
-    const config = await unseal(site.sealed_config, site.id, env.SITE_CONFIG_KEY);
+    const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
     const { mode, retentionDays, storage, recorder } = config.recording;
     return json({ id: site.id, domain, enabled: !!site.enabled, connected: !!site.credential_hash, revision: site.revision,
       appId: site.app_id, registeredOn: site.registered_on, expiresOn: site.expires_on, expired: expired(site),
@@ -110,7 +110,8 @@ async function admin(request, env, path) {
   }
   if (request.method !== "PUT") return error(405, "Method not allowed");
   const input = await jsonBody(request);
-  const saved = site && await unseal(site.sealed_config, site.id, env.SITE_CONFIG_KEY);
+  const configKey = await installationSecret(env, "SITE_CONFIG_KEY");
+  const saved = site && await unseal(site.sealed_config, site.id, configKey);
   const appId = input.appId ?? site?.app_id;
   const appSecret = input.appSecret || (appId === site?.app_id ? saved?.appSecret : null);
   const recording = saved && input.recording === undefined ? saved.recording : validateSettings(input, saved?.recording);
@@ -129,7 +130,7 @@ async function admin(request, env, path) {
     return error(409, "Disable Live before explicitly replacing the SFU application");
   }
   const id = site?.id ?? crypto.randomUUID().replaceAll("-", "");
-  const sealed = await seal({ appSecret, recording }, id, env.SITE_CONFIG_KEY);
+  const sealed = await seal({ appSecret, recording }, id, configKey);
   const bucket = recording.storage ? recording.storage.account + "/" + recording.storage.bucket : null;
   const enabled = input.enabled === undefined ? (site?.enabled ?? 1) : Number(input.enabled);
   try {
@@ -193,7 +194,7 @@ async function sfu(request, match, site, env, outbound) {
   if (!site.enabled) return error(403, "Live disabled");
   if (app !== site.app_id) return error(403, "SFU application belongs to a different website");
   if (!sfuAllowed(request.method, session, operation)) return error(405, "Method not allowed");
-  const config = await unseal(site.sealed_config, site.id, env.SITE_CONFIG_KEY);
+  const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
   const headers = { Authorization: "Bearer " + config.appSecret, "Content-Type": "application/json" };
   const body = request.method === "GET" ? undefined : await limitedBody(request, 2 << 20);
   const path = "apps/" + app + "/sessions/" + session + (operation ? "/" + operation : "");
@@ -219,7 +220,8 @@ export async function handle(request, env, outbound = fetch) {
       return json({ status: "ok" });
     }
     if (path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/")) return await admin(request, env, path);
-    if (path.startsWith("/v1/admin/session/") || path === "/v1/admin/accounts" || path.startsWith("/v1/admin/accounts/")) {
+    if (path === "/v1/admin/setup" || path.startsWith("/v1/admin/session/") ||
+        path === "/v1/admin/accounts" || path.startsWith("/v1/admin/accounts/")) {
       return await accounts(request, env, path);
     }
     if (path === "/v1/enroll" && request.method === "POST") return await enroll(request, env, outbound);
@@ -234,7 +236,7 @@ export async function handle(request, env, outbound = fetch) {
     if (!site || !equal(site.credential_hash, await hash(token))) return error(401, "Website authentication failed");
     if (match) return await sfu(request, match, site, env, outbound);
     if (isBackup) return await uploadBackup(request, env, site, path.split("/").slice(3));
-    const config = await unseal(site.sealed_config, site.id, env.SITE_CONFIG_KEY);
+    const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
     return json({ id: site.id, domain: site.domain, enabled: !!site.enabled && !expired(site), revision: site.revision,
       appId: site.app_id, expiresOn: site.expires_on, recording: config.recording, backupRequestedAt: site.backup_requested_at });
   } catch (cause) {
