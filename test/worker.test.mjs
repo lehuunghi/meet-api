@@ -29,13 +29,18 @@ function createTestWorker() {
   }, async batch(statements) { return Promise.all(statements.map(statement => statement.run())); } };
   const env = { DB, ADMIN_TOKEN: adminToken, SITE_CONFIG_KEY: "d".repeat(64), AUTH_PEPPER: "e".repeat(64) };
   let proof = "";
+  let proofStatus = 200;
+  let sfuRedirect = false;
   const calls = [];
   const outbound = async (url, options) => {
     calls.push({ url, options });
-    if (url.startsWith("https://school1.edu.vn/") || url.startsWith("https://school2.edu.vn/")) return new Response(proof);
+    assert.equal(options.redirect, "manual");
+    if (url.startsWith("https://school1.edu.vn/") || url.startsWith("https://school2.edu.vn/")) {
+      return new Response(proof, { status: proofStatus });
+    }
     assert.ok(url.startsWith("https://rtc.live.cloudflare.com/v1/apps/"));
-    assert.equal(options.redirect, "error");
     assert.equal(options.headers.Authorization, "Bearer " + providerSecret);
+    if (sfuRedirect) return Response.redirect("https://other.example.org");
     return Response.json({ sessionId: "session1" });
   };
   function call(path, method, auth, body, site = "", headers = {}) {
@@ -47,7 +52,10 @@ function createTestWorker() {
   }
   const admin = (domain, body) => call("/v1/admin/sites/" + domain, "PUT", adminToken, body);
   const enroll = (domain, credential) => call("/v1/enroll", "POST", "", { domain, credential });
-  return { sqlite, env, calls, call, admin, enroll, setProof: value => { proof = value; } };
+  return { sqlite, env, calls, call, admin, enroll,
+    setProof(value, status = 200) { proof = value; proofStatus = status; },
+    redirectSFU() { sfuRedirect = true; },
+  };
 }
 
 test("enrollment proves ownership and keeps SFU credentials central", async t => {
@@ -58,7 +66,10 @@ test("enrollment proves ownership and keeps SFU credentials central", async t =>
   assert.equal((await worker.admin("school2.edu.vn", config)).status, 409);
   assert.equal((await worker.enroll("not-registered.edu.vn", token)).status, 404);
   assert.equal(worker.calls.length, 0);
-  worker.setProof(await hash(token));
+  const proof = await hash(token);
+  worker.setProof(proof, 302);
+  assert.equal((await worker.enroll("school1.edu.vn", token)).status, 409);
+  worker.setProof(proof);
   assert.equal((await worker.enroll("school1.edu.vn", other)).status, 409);
   const result = await worker.enroll("school1.edu.vn", token);
   const { id } = await result.json();
@@ -90,6 +101,10 @@ test("separate websites cannot open each other's SFU applications and can be dis
   const created = await worker.call(alpha, "POST", token, undefined, id);
   assert.equal(created.status, 200);
   assert.equal((await created.json()).sessionId, "session1");
+  worker.redirectSFU();
+  const redirected = await worker.call(alpha, "POST", token, undefined, id);
+  assert.equal(redirected.status, 502);
+  assert.equal(redirected.headers.get("Location"), null);
   assert.equal((await worker.admin("school1.edu.vn", { ...config, enabled: false })).status, 200);
   assert.equal((await worker.call(alpha, "POST", token, undefined, id)).status, 403);
   assert.equal((await worker.call("/v1/admin/sites/school1.edu.vn/reset", "POST", adminToken)).status, 200);

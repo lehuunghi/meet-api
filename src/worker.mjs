@@ -180,7 +180,7 @@ async function enroll(request, env, outbound) {
   }
   try {
     const response = await outbound("https://" + domain + challengePath, {
-      redirect: "error", signal: AbortSignal.timeout(8000), headers: { "Cache-Control": "no-cache" },
+      redirect: "manual", signal: AbortSignal.timeout(8000), headers: { "Cache-Control": "no-cache" },
     });
     if (!response.ok || !equal(new TextDecoder().decode(await limitedBody(response, 96)).trim(), digest)) {
       return error(409, "Domain verification failed");
@@ -217,8 +217,9 @@ async function sfu(request, match, site, env, outbound) {
   const body = request.method === "GET" ? undefined : await limitedBody(request, 2 << 20);
   const path = "apps/" + app + "/sessions/" + session + (operation ? "/" + operation : "");
   const response = await outbound("https://rtc.live.cloudflare.com/v1/" + path, {
-    method: request.method, headers, body: body?.length ? body : undefined, redirect: "error", signal: AbortSignal.timeout(16000),
+    method: request.method, headers, body: body?.length ? body : undefined, redirect: "manual", signal: AbortSignal.timeout(16000),
   });
+  if (response.status >= 300 && response.status < 400) return error(502, "Service unavailable");
   const resultHeaders = { "Content-Type": "application/json", "Cache-Control": "no-store" };
   if (response.headers.has("Retry-After")) resultHeaders["Retry-After"] = response.headers.get("Retry-After");
   return new Response(response.ok ? response.body : JSON.stringify({ error: "SFU request rejected" }), {
