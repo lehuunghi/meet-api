@@ -83,6 +83,10 @@ Tài khoản **Quản trị viên** được tạo, khóa và đặt lại mật
 
 ## Phát hành một đường dẫn cài đặt
 
+Đối với VPS aaPanel, dùng [Meet API Client](https://github.com/lehuunghi/meet-api-client). Sau khi VPS kết nối, cấp **Mã website** trong phần **Kết nối website** rồi mở `/setup` để tạo trường và tài khoản quản trị. Mã khởi tạo dùng một lần và hết hạn sau 24 giờ. Các mục **Cloudflare SFU**, **Máy ghi và R2 video** và **Sao lưu R2** nằm trong chi tiết website trên Meet API.
+
+Phần dưới mô tả bộ cài Ubuntu độc lập trước đây.
+
 Cần quyền đọc mã nguồn Meet Server và checkout có commit cố định trong [runtime/upstream-commit](runtime/upstream-commit). Máy dựng dùng Go theo `go.mod`, Node.js, npm và Python 3.
 
 ```bash
@@ -109,7 +113,7 @@ Nhập tên miền ở bước cuối. Cần trỏ DNS về VPS và cho phép HT
 
 ## Sao lưu và chuyển Worker
 
-Trong **Website → Sao lưu**, chọn **Sao lưu cấu hình** để ghi ngay vào R2, hoặc **Yêu cầu sao lưu VPS** để gửi yêu cầu cho bộ cài khách. Worker tạo bản sao cấu hình định kỳ theo tên miền. VPS cài bản mới chạy tác vụ sao lưu hằng ngày và kiểm tra yêu cầu từ trang quản trị mỗi 5 phút. Với VPS đã cài phiên bản trước, tải bộ cài mới và chạy `sudo bash meet-install.sh --enable-backup`.
+Trong **Website → Sao lưu**, chọn **Sao lưu cấu hình** để ghi ngay vào R2, hoặc **Yêu cầu sao lưu VPS** để gửi yêu cầu cho máy khách. Worker tạo bản sao cấu hình hằng ngày theo tên miền. Với Meet API Client, bật hoặc tắt sao lưu tự động và đặt chu kỳ theo giờ trong **Chi tiết → Sao lưu R2**. VPS kiểm tra chính sách và yêu cầu mới mỗi 5 phút.
 
 Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB, cấu hình ứng dụng, dịch vụ và gói web đang chạy, được mã hóa bằng `age` trước khi tải lên. Bản ghi video tiếp tục nằm trong kho R2 video riêng của website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
 

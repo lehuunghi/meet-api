@@ -160,8 +160,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
         const domain = String(data.get("domain")).trim().toLowerCase();
         await api(sitePath(domain), "POST", datesPayload(data));
         await showSites();
-        await editSite(domain);
-        say("dialog-feedback", "Đã tạo website. Bạn có thể cấu hình kết nối và Live tại đây.", true);
+        await editSite(domain, true);
       },
     });
   }
@@ -202,7 +201,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     });
   }
 
-  async function editSite(domain) {
+  async function editSite(domain, isNew = false) {
     const site = await api(sitePath(domain));
     const recording = site.recording;
     const sfu = element("details");
@@ -235,12 +234,35 @@ export const dashboardScript = String.raw`(function startDashboard() {
 
     const connection = element("details");
     connection.open = true;
+    const setupCode = element("div", undefined, "resource-list");
+    async function issueCode() {
+      const result = await api(sitePath(domain) + "/setup-code", "POST");
+      site.revision = result.revision;
+      const code = field("Mã website", "setupCodeDisplay", { readOnly: true, value: result.code, autocomplete: "off" });
+      const setup = element("a", "Mở trang khởi tạo");
+      setup.href = "https://" + domain + "/setup#token=" + result.code;
+      setup.target = "_blank";
+      setup.rel = "noopener noreferrer";
+      setupCode.replaceChildren(code, controls(action("Sao chép mã", async () => {
+        await navigator.clipboard.writeText(result.code);
+        say("dialog-feedback", "Đã sao chép mã website.", true);
+      }), setup), element("p", "Dùng một lần, có hiệu lực đến " + timestamp(result.expiresAt) + ".", "hint"));
+    }
     connection.append(element("summary", "Kết nối website"),
       grid(field("Meet API", "apiOrigin", { readOnly: true, value: site.connection.origin }),
-        field("Mã website", "siteId", { readOnly: true, value: site.id })),
-      field("API đăng ký", "enrollment", { readOnly: true, value: site.connection.enrollment }),
-      field("API đồng bộ", "config", { readOnly: true, value: site.connection.config }),
-      element("p", site.connected ? "VPS đã kết nối." : "Chạy bộ cài trên VPS và nhập đúng tên miền. VPS tự xác minh và tạo khóa kết nối.", "hint"));
+        field("ID website", "siteId", { readOnly: true, value: site.id })),
+      element("p", site.connected ? "VPS đã kết nối." : "Chạy bộ cài với tên miền này để VPS tự kết nối.", "hint"),
+      element("p", "Dùng mã website ở trang /setup để tạo tài khoản quản trị đầu tiên.", "hint"));
+    if (state.user?.role === "admin" && site.enabled && !site.expired) {
+      connection.append(controls(action("Tạo mã website", issueCode, "primary")), setupCode);
+    }
+    const backup = element("details");
+    backup.append(element("summary", "Sao lưu R2"),
+      element("p", "Meet API sao lưu cấu hình mỗi ngày và lưu bản sao theo tên miền. Có thể yêu cầu tạo bản sao VPS trong mục Sao lưu.", "hint"),
+      grid(field("Tự động sao lưu dữ liệu VPS", "backupAutomatic", { type: "checkbox", checked: site.backup.automatic }),
+        field("Chu kỳ sao lưu VPS (giờ)", "backupIntervalHours", {
+          type: "number", min: 1, max: 168, required: true, value: site.backup.intervalHours,
+        })));
     const versions = element("details");
     const version = site.version;
     versions.append(element("summary", "Phiên bản website"),
@@ -261,7 +283,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
       }, "primary")));
     }
 
-    const nodes = [dateFields(site), connection, versions, sfu, advanced,
+    const nodes = [dateFields(site), connection, versions, sfu, advanced, backup,
       field("Cho phép sử dụng Live", "siteEnabled", { type: "checkbox", checked: site.enabled })];
     if (!site.enabled) nodes.push(field("Xác nhận thay ứng dụng SFU chính khi website đang tạm dừng",
       "replaceApp", { type: "checkbox" }));
@@ -276,6 +298,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     openEditor(domain, nodes, { label: "Lưu website", async run(data) {
       const payload = {
         ...datesPayload(data), revision: site.revision, enabled: data.has("siteEnabled"), replaceApp: data.has("replaceApp"),
+        backup: { automatic: data.has("backupAutomatic"), intervalHours: Number(data.get("backupIntervalHours")) },
         sfus: sfus.values().filter(item => item.appId).map(item => ({ ...item, weight: Number(item.weight) })),
         recording: { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30,
           recorders: recorders.values().filter(item => item.origin) },
@@ -287,6 +310,10 @@ export const dashboardScript = String.raw`(function startDashboard() {
       await editSite(domain);
       say("dialog-feedback", "Đã lưu " + domain + ".", true);
     } });
+    if (isNew && state.user?.role === "admin") {
+      await issueCode();
+      say("dialog-feedback", "Đã tạo website và cấp mã khởi tạo.", true);
+    }
   }
 
   async function backups(domain) {

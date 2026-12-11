@@ -84,6 +84,50 @@ test("enrollment proves ownership and keeps SFU credentials central", async t =>
   assert.ok(!(await response.text()).includes(providerSecret));
 });
 
+test("a website code is private, replaces the previous code and is consumed once by its connected VPS", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const first = "school1.edu.vn";
+  const second = "school2.edu.vn";
+  const { id } = await (await worker.admin(first, {})).json();
+  const { id: otherID } = await (await worker.admin(second, {})).json();
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(first, token)).status, 200);
+  worker.setProof(await hash(other));
+  assert.equal((await worker.enroll(second, other)).status, 200);
+
+  const issue = () => worker.call("/v1/admin/sites/" + first + "/setup-code", "POST", adminToken);
+  const previous = (await (await issue()).json()).code;
+  const latest = await issue();
+  assert.equal(latest.status, 201);
+  const { code, expiresAt } = await latest.json();
+  assert.match(code, /^[a-f0-9]{64}$/);
+  assert.ok(expiresAt > Date.now() / 1000);
+  const config = await worker.call("/v1/config", "GET", token, undefined, id);
+  assert.equal((await config.json()).setup, undefined);
+  const verify = value => worker.call("/v1/config", "POST", token, { setupCode: value }, id);
+  assert.equal((await verify(id)).status, 403);
+  assert.equal((await verify(previous)).status, 403);
+  assert.equal((await worker.call("/v1/config", "POST", other, { setupCode: code }, otherID)).status, 403);
+  const results = await Promise.all([verify(code), verify(code)]);
+  assert.equal(results.filter(response => response.status === 200).length, 1);
+  assert.equal((await verify(code)).status, 403);
+});
+
+test("backup schedules are controlled by Meet API and scoped to each website", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  assert.equal((await worker.admin(domain, { backup: { automatic: true, intervalHours: 0 } })).status, 400);
+  const { id } = await (await worker.admin(domain, { backup: { automatic: false, intervalHours: 12 } })).json();
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(domain, token)).status, 200);
+  const get = async () => (await worker.call("/v1/config", "GET", token, undefined, id)).json();
+  assert.deepEqual((await get()).backup, { automatic: false, intervalHours: 12 });
+  assert.equal((await worker.admin(domain, { backup: { automatic: true, intervalHours: 2 } })).status, 200);
+  assert.deepEqual((await get()).backup, { automatic: true, intervalHours: 2 });
+});
+
 test("separate websites cannot open each other's SFU applications and can be disabled", async t => {
   const worker = createTestWorker();
   t.after(() => worker.sqlite.close());

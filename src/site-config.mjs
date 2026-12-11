@@ -3,6 +3,13 @@ import { credentialPattern, identifierPattern, normalizeDomain } from "./securit
 const modes = new Set(["none", "browser", "cluster", "cloudflare"]);
 const secretValue = value => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\s\u0000-\u001f]/.test(value);
 export const versionPattern = /^[0-9a-f]{40}$/;
+export const defaultBackup = { automatic: true, intervalHours: 24 };
+
+export function readBackup(input = defaultBackup) {
+  if (typeof input?.automatic !== "boolean" || !Number.isInteger(input.intervalHours) ||
+      input.intervalHours < 1 || input.intervalHours > 168) return null;
+  return { automatic: input.automatic, intervalHours: input.intervalHours };
+}
 
 export function siteSFUs(site, config) {
   if (Array.isArray(config.sfus)) return config.sfus;
