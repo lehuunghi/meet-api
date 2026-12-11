@@ -43,13 +43,15 @@ Khi nâng cấp, giữ nguyên tên tài nguyên, khóa mã hóa cấu hình và
 3. Chạy `npx wrangler d1 migrations apply DB --remote --config wrangler.toml`, rồi `npx wrangler deploy --config wrangler.toml --secrets-file ĐƯỜNG_DẪN_TỆP_JSON`. Kiểm tra `GET /healthz`.
 4. Tạo quản trị viên ban đầu qua `POST /v1/admin/accounts` với Bearer `ADMIN_TOKEN` và JSON gồm `username`, `password` và `"role":"admin"`.
 
-Tạo một ứng dụng [Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/) cho từng website. Trên Worker, gọi `PUT /v1/admin/sites/<domain>` bằng Bearer `ADMIN_TOKEN` để chuẩn bị tên miền trước khi chạy bộ cài. Ví dụ cấu hình chạy Live:
+Trong **Website → Thêm website**, nhập tên miền, ngày đăng ký và ngày hết hạn. Khi lưu xong, mở **Chi tiết** để xem địa chỉ Meet API, mã website, API đăng ký, API đồng bộ và cấu hình dịch vụ. Bộ cài trên VPS tạo khóa kết nối riêng và xác minh tên miền khi đăng ký. Trên Worker, API quản trị `POST /v1/admin/sites/<domain>` tạo mới, còn `PUT` cập nhật hoặc tạo theo luồng cũ. Ví dụ cấu hình chạy Live qua API:
 
 ```json
 {"appId":"SFU_APP_ID","appSecret":"SFU_APP_SECRET","enabled":true,"recording":{"mode":"none"}}
 ```
 
 Giữ cấu hình có khóa trong tệp chỉ chủ đọc được. Có thể gửi tệp bằng `curl --json @site.json` cùng header xác thực tại máy quản trị. API chỉ gửi lại ID, tên miền và App ID. `GET` cùng đường dẫn cho biết website đã đăng ký kết nối hay chưa và phiên bản cấu hình.
+
+Trong **Cloudflare SFU**, có thể thêm tối đa 12 ứng dụng SFU, đặt trọng số và chọn SFU nhận phiên mới. App ID thuộc riêng một website. Lõi mới dùng danh sách để phân bổ buổi, lõi cũ tiếp tục nhận SFU chính ở dòng đầu. [Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/)
 
 ### Quản trị website và người dùng
 
@@ -77,6 +79,8 @@ Tài khoản **Quản trị viên** được tạo, khóa và đặt lại mật
 
 Đăng ký website với dịch vụ máy ghi tương ứng. Với [Worker ghi hình của Meet Server](https://github.com/lehuunghi/meet-server/blob/main/runtime/cloud-recorder/wrangler.jsonc), tạo token 64 ký tự hex theo giao thức của máy ghi với site ID do Meet API cấp và origin HTTPS của website. Có thể tạo site với `mode: none` để lấy ID trước, rồi cập nhật máy ghi. Chế độ `cluster` dùng cụm máy ghi đăng ký ở lõi website theo quy trình upstream. Bộ cài Ubuntu cung cấp website và kết nối, còn máy ghi là dịch vụ tùy chọn triển khai riêng. Khóa SFU được giữ trên Worker, còn khóa R2 riêng của website được cấp cho chính máy chủ website để phục vụ bản ghi.
 
+Ở chế độ **Cloudflare**, có thể thêm tối đa 8 địa chỉ máy ghi. Mỗi buổi được gán một địa chỉ trong danh sách. Hãy kết thúc các tác vụ ghi đang chạy trước khi gỡ hoặc đổi token máy ghi.
+
 ## Phát hành một đường dẫn cài đặt
 
 Cần quyền đọc mã nguồn Meet Server và checkout có commit cố định trong [runtime/upstream-commit](runtime/upstream-commit). Máy dựng dùng Go theo `go.mod`, Node.js, npm và Python 3.
@@ -87,6 +91,13 @@ bash scripts/package-release.sh dist https://meet-api.example.org https://downlo
 ```
 
 Lệnh đầu chạy kiểm thử Go, dựng giao diện và lõi Linux amd64. Lệnh thứ hai ký gói và tạo `install.sh` chứa khóa công khai để xác minh gói. Dùng một cặp khóa phát hành lâu dài và lưu khóa riêng trên hệ thống dựng. Phục vụ `install.sh`, `meet-school-linux-amd64.tar.gz` và tệp `.sig` tại cùng URL phát hành HTTPS.
+
+### Cập nhật website
+
+1. Dựng và ký gói từ commit phát hành, rồi tải ba tệp lên cùng thư mục HTTPS. Dùng mã đầy đủ từ `git rev-parse HEAD` ở repository `meet-api` để nhận diện bản dựng.
+2. Vào **Website → Phiên bản website**, công bố commit và URL `install.sh`.
+3. Mở **Chi tiết → Phiên bản website → Cập nhật phiên bản mới nhất** để gửi yêu cầu đến VPS. VPS tải gói từ nơi phát hành đã thiết lập, kiểm tra chữ ký và commit, sao lưu SQL rồi cập nhật khi hết buổi Live.
+4. Với website đã cài bộ cài cũ, bật nhận cập nhật một lần bằng `sudo bash meet-install.sh --enable-updates` với bản cài mới phát hành cho cùng Meet API. Bộ cài giữ khóa xác minh đã ghim nếu có. Nếu cần phục hồi, bản sao SQL trước nâng cấp nằm tại `/var/lib/meet-site/pre-upgrade.sql`.
 
 Trên **Ubuntu 24.04 x86_64** mới, người quản trị tải và chạy một đường dẫn. URL sau là ví dụ thay bằng URL phát hành đã cấu hình:
 

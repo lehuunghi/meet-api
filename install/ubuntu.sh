@@ -30,6 +30,36 @@ BACKUP_UNITS
   printf 'Lưu khóa khôi phục VPS riêng: %s\n' "$base/backup-identity.age"
 }
 
+install_updates() {
+  if [[ -s $base/release.pub ]] && ! cmp -s "$base/release.pub" <(printf '%s' "$public_key" | openssl base64 -d -A); then
+    die 'Khóa phát hành khác khóa đã lưu trên VPS.'
+  fi
+  printf '%s' "$public_key" | openssl base64 -d -A >"$base/release.pub"
+  printf '%s\n' "$releases" >"$base/release-origin"
+  cat >"$app/sync.py" <<'PY'
+@SYNC_PY@
+PY
+  cat >"$app/upgrade.py" <<'PY'
+@UPGRADE_PY@
+PY
+  chmod 0750 "$app/sync.py" "$app/upgrade.py"
+  cat >/etc/systemd/system/meet-site-upgrade.service <<'UNIT'
+[Unit]
+Description=Install a signed update for Meet website
+After=network-online.target mariadb.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/meet-site/upgrade.py
+TimeoutStartSec=25min
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+UNIT
+  chmod 0644 /etc/systemd/system/meet-site-upgrade.service
+  systemctl daemon-reload
+}
+
 if [[ ${1:-} = --enable-backup ]]; then
   [[ -f $base/installed ]] || die 'Cần cài website Meet trước.'
   export DEBIAN_FRONTEND=noninteractive
@@ -38,7 +68,13 @@ if [[ ${1:-} = --enable-backup ]]; then
   install_backup
   exit 0
 fi
-[[ $# = 0 ]] || die 'Tùy chọn hỗ trợ: --enable-backup.'
+if [[ ${1:-} = --enable-updates ]]; then
+  [[ -f $base/installed && $(<"$base/central-origin") = "$api" ]] || die 'Bộ cài không khớp với Meet API của website.'
+  install_updates
+  systemctl start meet-site-sync.service
+  exit 0
+fi
+[[ $# = 0 ]] || die 'Tùy chọn hỗ trợ: --enable-backup, --enable-updates.'
 [[ ! -e $base/installed ]] || die 'Website đã được cài. Dùng bản nâng cấp đã kiểm thử để đổi phiên bản.'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -76,6 +112,9 @@ install -d -m 0755 "$app" "$app/web" "$docroot/.well-known/acme-challenge"
 install -m 0755 "$tmp/bundle/meet" "$app/meet"
 cp -R "$tmp/bundle/web/." "$app/web/"
 chmod -R a+rX "$app/web"
+if [[ -s $tmp/bundle/release-version ]]; then
+  install -m 0600 "$tmp/bundle/release-version" "$base/release-version"
+fi
 printf '%s\n' "$domain" >"$base/domain"
 printf '%s\n' "$api" >"$base/central-origin"
 if [[ ! -s $base/central-token ]]; then
@@ -257,11 +296,7 @@ if site.get("domain") != domain or not re.fullmatch("[a-f0-9]{32}", site.get("id
 PY
 rm -f "$docroot/.well-known/meet-api-enrollment"
 
-# Embedded by scripts/package-release.sh.
-cat >"$app/sync.py" <<'PY'
-@SYNC_PY@
-PY
-chmod 0755 "$app/sync.py"
+install_updates
 python3 "$app/sync.py"
 cat >/etc/systemd/system/meet-site-sync.service <<UNIT
 [Unit]

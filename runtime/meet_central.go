@@ -1,19 +1,34 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"os"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
+type centralRecorder struct {
+	Origin string `json:"origin"`
+	Token  string `json:"token"`
+}
+
 type centralSiteConfig struct {
-	ID        string `json:"id"`
-	Domain    string `json:"domain"`
-	Enabled   bool   `json:"enabled"`
-	Revision  int    `json:"revision"`
-	AppID     string `json:"appId"`
+	ID          string `json:"id"`
+	Domain      string `json:"domain"`
+	Enabled     bool   `json:"enabled"`
+	LiveEnabled *bool  `json:"liveEnabled"`
+	Revision    int    `json:"revision"`
+	AppID       string `json:"appId"`
+	SFUs        []struct {
+		AppID   string `json:"appId"`
+		Weight  int    `json:"weight"`
+		Enabled bool   `json:"enabled"`
+	} `json:"sfus"`
 	Recording struct {
 		Mode          string `json:"mode"`
 		RetentionDays int    `json:"retentionDays"`
@@ -23,10 +38,8 @@ type centralSiteConfig struct {
 			Access  string `json:"access"`
 			Secret  string `json:"secret"`
 		} `json:"storage"`
-		Recorder *struct {
-			Origin string `json:"origin"`
-			Token  string `json:"token"`
-		} `json:"recorder"`
+		Recorder  *centralRecorder  `json:"recorder"`
+		Recorders []centralRecorder `json:"recorders"`
 	} `json:"recording"`
 }
 
@@ -46,7 +59,7 @@ func centralConfig() (centralSiteConfig, error) {
 		return config, err
 	}
 	err = json.Unmarshal(raw, &config)
-	if err == nil && (config.ID == "" || config.AppID == "" || config.Revision < 1) {
+	if err == nil && (config.ID == "" || config.Revision < 1 || (config.SFUs == nil && config.AppID == "")) {
 		err = errors.New("invalid central site config")
 	}
 	return config, err
@@ -64,10 +77,23 @@ func loadSettings() (systemSettings, error) {
 	if settings.Platform == "" {
 		settings.Platform = "school"
 	}
-	settings.SFU = []sfuProvider{{
-		ID: "meet-api", Name: "Meet API", AppID: config.AppID,
-		Secret: "central-managed", Weight: 1, Enabled: config.Enabled,
-	}}
+	settings.SFU = nil
+	if config.SFUs == nil && config.AppID != "" {
+		settings.SFU = []sfuProvider{{ID: "meet-api", Name: "Meet API", AppID: config.AppID,
+			Secret: "central-managed", Weight: 1, Enabled: config.Enabled}}
+	}
+	live := config.Enabled
+	if config.LiveEnabled != nil {
+		live = *config.LiveEnabled
+	}
+	for i, provider := range config.SFUs {
+		id := "meet-api"
+		if i != 0 {
+			id += "-" + digest(provider.AppID)[:20]
+		}
+		settings.SFU = append(settings.SFU, sfuProvider{ID: id, Name: provider.AppID, AppID: provider.AppID,
+			Secret: "central-managed", Weight: provider.Weight, Enabled: live && provider.Enabled})
+	}
 	settings.RecordingMode = config.Recording.Mode
 	settings.Retention = config.Recording.RetentionDays
 	settings.R2 = r2Settings{}
@@ -79,6 +105,48 @@ func loadSettings() (systemSettings, error) {
 		settings.CloudRecording = cloudRecordingSettings{Origin: recorder.Origin, Site: config.ID, Token: recorder.Token}
 	}
 	return settings, nil
+}
+
+func (a *app) meetRecorder(ctx context.Context, meeting string, primary cloudRecordingSettings, assign bool) cloudRecordingSettings {
+	if os.Getenv("MEET_CENTRAL_URL") == "" {
+		return primary
+	}
+	config, err := centralConfig()
+	if err != nil || len(config.Recording.Recorders) < 2 {
+		return primary
+	}
+	key := "meet-cloud-recorder:" + meeting
+	origin, err := a.cache.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		if !assign {
+			return primary
+		}
+		// Keep existing recorder jobs on the original endpoint when the pool is expanded.
+		origin = primary.Origin
+		if a.cache.Exists(ctx, "cloud-recording-state:"+meeting).Val() == 0 {
+			score := ""
+			for _, node := range config.Recording.Recorders {
+				if next := digest(meeting + ":" + node.Origin); next > score {
+					score, origin = next, node.Origin
+				}
+			}
+		}
+		created, err := a.cache.SetNX(ctx, key, origin, 48*time.Hour).Result()
+		if err != nil {
+			return cloudRecordingSettings{}
+		}
+		if !created {
+			origin = a.cache.Get(ctx, key).Val()
+		}
+	} else if err != nil {
+		return cloudRecordingSettings{}
+	}
+	for _, node := range config.Recording.Recorders {
+		if node.Origin == origin {
+			return cloudRecordingSettings{Origin: node.Origin, Site: config.ID, Token: node.Token}
+		}
+	}
+	return cloudRecordingSettings{}
 }
 
 func meetCloudTarget(req *http.Request) error {

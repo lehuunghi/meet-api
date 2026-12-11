@@ -13,5 +13,6 @@ openssl dgst -sha256 -sign "$key" -out "$bundle.sig" "$bundle"
 sed -e "s|@MEET_API_ORIGIN@|$api|g" -e "s|@RELEASE_ORIGIN@|${origin%/}|g" \
     -e "s|@RELEASE_KEY@|$pub|g" -e "/^@SYNC_PY@$/r $root/install/sync.py" \
     -e "/^@BACKUP_PY@$/r $root/install/backup.py" -e "/^@BACKUP_UNITS@$/r $root/install/backup-units.sh" \
-    -e '/^@\(SYNC_PY\|BACKUP_PY\|BACKUP_UNITS\)@$/d' "$root/install/ubuntu.sh" > "$output/install.sh"
+    -e "/^@UPGRADE_PY@$/r $root/install/upgrade.py" \
+    -e '/^@\(SYNC_PY\|BACKUP_PY\|BACKUP_UNITS\|UPGRADE_PY\)@$/d' "$root/install/ubuntu.sh" > "$output/install.sh"
 printf '%s\n' "$output/install.sh" "$bundle" "$bundle.sig"

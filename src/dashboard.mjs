@@ -48,7 +48,7 @@ const html = `<!doctype html>
   <section id="websites" hidden>
     <div class="section-head">
       <div><h1>Website</h1><p>Quản lý quyền Live và sao lưu theo tên miền.</p></div>
-      <div class="actions"><button type="button" id="restore-button">Khôi phục cấu hình</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
+      <div class="actions"><button type="button" id="publish-release" hidden>Phiên bản website</button><button type="button" id="restore-button">Khôi phục cấu hình</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
     </div>
     <div class="panel">
       <form id="search-form" class="toolbar">
@@ -57,7 +57,7 @@ const html = `<!doctype html>
       </form>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Sao lưu VPS</th><th scope="col">Thao tác</th></tr></thead>
+          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Phiên bản</th><th scope="col">Sao lưu VPS</th><th scope="col">Thao tác</th></tr></thead>
           <tbody id="site-list"></tbody>
         </table>
       </div>

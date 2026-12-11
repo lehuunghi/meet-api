@@ -14,8 +14,9 @@ const providerSecret = "private-sfu-secret";
 
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(readFileSync(new URL("../migrations/0001_sites.sql", import.meta.url), "utf8"));
-  sqlite.exec(readFileSync(new URL("../migrations/0002_management.sql", import.meta.url), "utf8"));
+  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql"]) {
+    sqlite.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
+  }
   const DB = { prepare(sql) {
     const statement = sqlite.prepare(sql);
     return { bind(...args) {
@@ -145,6 +146,44 @@ test("a disabled site stays disabled when rotating keys and requires explicit SF
   const site = await status.json();
   assert.equal(site.appId, "beta");
   assert.equal(site.enabled, false);
+});
+
+test("a website starts from dates only, then connects SFU and recorder pools", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const base = "/v1/admin/sites/" + domain;
+  const created = await worker.admin(domain, { registeredOn: "2026-01-01", expiresOn: "2099-01-01" });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(domain, token)).status, 200);
+  assert.equal((await (await worker.call("/v1/config", "GET", token, undefined, id)).json()).enabled, false);
+  const sfus = ["alpha", "beta"].map(appId => ({ appId, appSecret: providerSecret, weight: 5 }));
+  const recorders = ["https://one.recorder.org", "https://two.recorder.org"].map(origin => ({ origin, token }));
+  const recording = { mode: "cloudflare", recorders, storage: {
+    account: "1".repeat(32), bucket: "school-one", access: "private-key", secret: "private-bucket-secret",
+  } };
+  assert.equal((await worker.admin(domain, { sfus, recording })).status, 200);
+  const view = await (await worker.call(base, "GET", adminToken)).json();
+  assert.equal(view.connection.enrollment, "https://meet.example.org/v1/enroll");
+  assert.equal(view.sfus.length, 2);
+  assert.equal(view.recording.recorders.length, 2);
+  assert.ok(!JSON.stringify(view).includes(providerSecret));
+  assert.equal((await worker.call("/v1/sfu/apps/beta/sessions/new", "POST", token, undefined, id)).status, 200);
+  assert.equal((await worker.admin("school2.edu.vn", { sfus: [{ appId: "beta", appSecret: providerSecret }] })).status, 409);
+  assert.equal((await worker.admin(domain, { sfus: sfus.slice(0, 1) })).status, 409);
+  const status = await worker.call("/v1/config", "GET", token, undefined, id);
+  assert.equal((await status.json()).recording.recorders.length, 2);
+  const release = { version: "a".repeat(40), installUrl: "https://downloads.edu.vn/school/install.sh" };
+  assert.equal((await worker.call("/v1/admin/release", "PUT", adminToken, release)).status, 200);
+  assert.equal((await worker.call(base + "/update", "POST", adminToken)).status, 202);
+  const updating = await (await worker.call("/v1/config", "GET", token, undefined, id)).json();
+  assert.equal(updating.update.version, release.version);
+  assert.equal((await worker.call("/v1/client-status", "POST", token, { version: release.version }, id)).status, 200);
+  const updated = await (await worker.call(base, "GET", adminToken)).json();
+  assert.equal(updated.version.installed, release.version);
+  assert.equal(updated.version.requested, null);
 });
 
 test("the expiry date includes the full day in Vietnam and can be extended", async t => {

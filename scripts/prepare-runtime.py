@@ -34,3 +34,14 @@ replace("setup.go", "\t\tc, e := r.Cookie(\"meet_operator\")\n",
 replace("setup.go", "\tsend(w, 200, map[string]any{\"ok\": true, \"retention_days\": in.Settings.Retention,",
         "\tif schools == 0 && os.Getenv(\"MEET_CENTRAL_URL\") != \"\" { _ = os.Remove(configPath(\"setup-token\")) }\n"
         "\tsend(w, 200, map[string]any{\"ok\": true, \"retention_days\": in.Settings.Retention,")
+replace("cloud_recording.go",
+        "\t\t\tbody, _ := json.Marshal(map[string]string{\"site\": cfg.CloudRecording.Site,",
+        "\t\t\tprovider := a.meetRecorder(ctx, v.Meeting, cfg.CloudRecording, true)\n"
+        "\t\t\tif !provider.ready() { return }\n"
+        "\t\t\tbody, _ := json.Marshal(map[string]string{\"site\": provider.Site,")
+replace("cloud_recording.go", 'strings.TrimRight(cfg.CloudRecording.Origin, "/")', 'strings.TrimRight(provider.Origin, "/")')
+replace("cloud_recording.go", '\"Bearer \"+cfg.CloudRecording.Token', '\"Bearer \"+provider.Token')
+replace("cloud_recording.go", '\tif err != nil || !cfg.CloudRecording.ready() || !cloudID.MatchString(meeting)',
+        '\tprovider := a.meetRecorder(r.Context(), meeting, cfg.CloudRecording, false)\n'
+        '\tif err != nil || !provider.ready() || !cloudID.MatchString(meeting)')
+replace("cloud_recording.go", 'cloudMAC(cfg.CloudRecording.Token, "job', 'cloudMAC(provider.Token, "job')

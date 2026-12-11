@@ -74,6 +74,7 @@ def make_archive(work):
                      Path("/etc/systemd/system/meet-site-redis.service"),
                      Path("/etc/systemd/system/meet-site-sync.service"),
                      Path("/etc/systemd/system/meet-site-sync.timer"),
+                     Path("/etc/systemd/system/meet-site-upgrade.service"),
                      Path("/etc/systemd/system/meet-site-backup.service"),
                      Path("/etc/systemd/system/meet-site-backup.timer")):
             if path.exists():

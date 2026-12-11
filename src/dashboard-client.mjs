@@ -136,40 +136,134 @@ export const dashboardScript = String.raw`(function startDashboard() {
       row.append(cell("Tên miền", site.domain), cell("Đăng ký", date(site.registered_on)),
         cell("Hết hạn", site.expires_on ? date(site.expires_on) : "Không giới hạn"),
         cell("Trạng thái", element("span", status[0], "status " + status[1])),
-        cell("Sao lưu VPS", timestamp(site.vps_backup_at)),
-        cell("Thao tác", controls(action("Chỉnh sửa", () => editSite(site.domain)), action("Sao lưu", () => backups(site.domain)))));
+        cell("Phiên bản", site.installed_version?.slice(0, 12) || "—"), cell("Sao lưu VPS", timestamp(site.vps_backup_at)),
+        cell("Thao tác", controls(action("Chi tiết", () => editSite(site.domain)), action("Sao lưu", () => backups(site.domain)))));
       list.append(row);
     }
     byId("sites-empty").hidden = Boolean(list.children.length);
     byId("more-sites").hidden = !state.next;
   }
 
+  function dateFields(site = {}) {
+    return grid(field("Ngày đăng ký", "registeredOn", { type: "date", required: true, value: site.registeredOn || state.today }),
+      field("Ngày hết hạn", "expiresOn", { type: "date", value: site.expiresOn || "" }));
+  }
+
+  function datesPayload(data) {
+    return { registeredOn: data.get("registeredOn"), expiresOn: data.get("expiresOn") || null };
+  }
+
+  function addSite() {
+    openEditor("Thêm website", [field("Tên miền", "domain", { required: true }), dateFields()], {
+      label: "Tạo website",
+      async run(data) {
+        const domain = String(data.get("domain")).trim().toLowerCase();
+        await api(sitePath(domain), "POST", datesPayload(data));
+        await showSites();
+        await editSite(domain);
+        say("dialog-feedback", "Đã tạo website. Bạn có thể cấu hình kết nối và Live tại đây.", true);
+      },
+    });
+  }
+
+  function repeatFields(items, makeFields, label, limit) {
+    const list = element("div", undefined, "resource-list");
+    function add(value) {
+      const row = element("div", undefined, "resource-row");
+      row.append(makeFields(value), controls(action("Bỏ dòng", () => row.remove())));
+      list.append(row);
+    }
+    for (const item of items) add(item);
+    const button = action(label, () => {
+      if (list.children.length >= limit) throw new Error("Đã đạt giới hạn " + limit + " mục.");
+      add({});
+    });
+    return {
+      list,
+      button,
+      values() {
+        return Array.from(list.children, row => Object.fromEntries(Array.from(row.querySelectorAll("input"), input =>
+          [input.name, input.type === "checkbox" ? input.checked : input.value])));
+      },
+    };
+  }
+
+  function publishRelease() {
+    return api("/v1/admin/release").then(({ release }) => {
+      openEditor("Phiên bản website", [
+        field("Commit gói cài đã ký", "version", { required: true, minLength: 40, maxLength: 40, value: release?.version || "" }),
+        field("Địa chỉ install.sh", "installUrl", { required: true, type: "url", value: release?.installUrl || "" }),
+        element("p", "Công bố gói đã dựng và ký. Yêu cầu cập nhật từng VPS trong Chi tiết website.", "hint"),
+      ], { label: "Công bố phiên bản", async run(data) {
+        await api("/v1/admin/release", "PUT", Object.fromEntries(data));
+        closeEditor();
+        say("main-feedback", "Đã công bố bản phát hành.", true);
+      } });
+    });
+  }
+
   async function editSite(domain) {
-    const site = domain ? await api(sitePath(domain)) : {};
-    const recording = site.recording || { mode: "none", retentionDays: 30 };
+    const site = await api(sitePath(domain));
+    const recording = site.recording;
+    const sfu = element("details");
+    const sfus = repeatFields(site.sfus, item => grid(
+      field("SFU App ID", "appId", { value: item.appId || "" }),
+      field("App Secret", "appSecret", { type: "password", autocomplete: "off" }),
+      field("Trọng số", "weight", { type: "number", min: 1, max: 100, value: item.weight || 1 }),
+      field("Nhận phiên mới", "enabled", { type: "checkbox", checked: item.enabled ?? true })), "Thêm SFU", 12);
+    sfu.append(element("summary", "Cloudflare SFU (" + site.sfus.length + ")"), sfus.list, controls(sfus.button),
+      element("p", "Dòng đầu là SFU chính. Để trống App Secret để giữ khóa đã lưu. Tạm dừng Live trước khi bỏ SFU.", "hint"));
     const advanced = element("details");
-    let recordingChanged = false;
-    advanced.addEventListener("input", () => { recordingChanged = true; });
+    const recorders = repeatFields(recording.recorders, node => grid(
+      field("Địa chỉ máy ghi Cloudflare", "origin", { type: "url", value: node.origin || "" }),
+      field("Token máy ghi", "token", { type: "password", autocomplete: "off" })), "Thêm máy ghi", 8);
     const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Máy ghi riêng"], ["cloudflare", "Cloudflare"]];
+    const mode = choice("Chế độ ghi", "mode", modes, recording.mode);
+    const recorderPanel = element("div", undefined, "resource-list");
+    const synchronize = () => { recorderPanel.hidden = mode.querySelector("select").value !== "cloudflare"; };
+    mode.addEventListener("change", synchronize);
+    recorderPanel.append(recorders.list, controls(recorders.button));
+    synchronize();
     advanced.append(element("summary", "Máy ghi và R2 video"),
-      grid(choice("Chế độ ghi", "mode", modes, recording.mode),
+      grid(mode,
         field("Ngày giữ video", "retentionDays", { type: "number", min: "1", max: "3650", value: String(recording.retentionDays) }),
         field("R2 Account ID", "r2Account", { value: recording.storage?.account || "" }),
         field("R2 Bucket", "r2Bucket", { value: recording.storage?.bucket || "" }),
         field("R2 Access Key", "r2Access", { type: "password", autocomplete: "off" }),
-        field("R2 Secret Key", "r2Secret", { type: "password", autocomplete: "off" }),
-        field("Địa chỉ máy ghi Cloudflare", "recorderOrigin", { type: "url", value: recording.recorder?.origin || "" }),
-        field("Token máy ghi", "recorderToken", { type: "password", autocomplete: "off" })),
+        field("R2 Secret Key", "r2Secret", { type: "password", autocomplete: "off" })), recorderPanel,
       element("p", "Khóa đã lưu được giữ khi bạn để ô khóa trống.", "hint"));
 
-    const nodes = [field("Tên miền", "domain", { required: true, value: domain || "", readOnly: Boolean(domain) }),
-      grid(field("Ngày đăng ký", "registeredOn", { type: "date", required: true, value: site.registeredOn || state.today }),
-        field("Ngày hết hạn", "expiresOn", { type: "date", value: site.expiresOn || "" })),
-      grid(field("SFU App ID", "appId", { required: true, value: site.appId || "", readOnly: Boolean(site.enabled) }),
-        field("SFU App Secret", "appSecret", { type: "password", required: !domain, autocomplete: "off" })),
-      field("Cho phép sử dụng Live", "enabled", { type: "checkbox", checked: site.enabled ?? true }), advanced];
+    const connection = element("details");
+    connection.open = true;
+    connection.append(element("summary", "Kết nối website"),
+      grid(field("Meet API", "apiOrigin", { readOnly: true, value: site.connection.origin }),
+        field("Mã website", "siteId", { readOnly: true, value: site.id })),
+      field("API đăng ký", "enrollment", { readOnly: true, value: site.connection.enrollment }),
+      field("API đồng bộ", "config", { readOnly: true, value: site.connection.config }),
+      element("p", site.connected ? "VPS đã kết nối." : "Chạy bộ cài trên VPS và nhập đúng tên miền. VPS tự xác minh và tạo khóa kết nối.", "hint"));
+    const versions = element("details");
+    const version = site.version;
+    versions.append(element("summary", "Phiên bản website"),
+      element("p", "Đã cài: " + (version.installed?.slice(0, 12) || "Chưa báo phiên bản") +
+        " · Mới nhất: " + (version.release?.version.slice(0, 12) || "Chưa công bố")),
+      element("p", "Kết nối gần nhất: " + timestamp(version.lastSeen), "hint"));
+    if (version.requested) versions.append(element("p", "Đã yêu cầu cập nhật " + version.requested.slice(0, 12), "hint"));
+    if (version.error) versions.append(element("p", {
+      busy: "VPS đang có buổi Live hoặc đang bảo trì, hệ thống sẽ thử lại.",
+      failed: "VPS báo cập nhật chưa thành công.",
+      release: "Gói tải xuống chưa khớp bản phát hành đã ký.",
+    }[version.error] || "VPS báo lỗi khi cập nhật.", "hint"));
+    if (site.connected && version.release && version.installed !== version.release.version) {
+      versions.append(controls(action("Cập nhật phiên bản mới nhất", async () => {
+        await api(sitePath(domain) + "/update", "POST");
+        await editSite(domain);
+        say("dialog-feedback", "Đã gửi yêu cầu cập nhật đến VPS.", true);
+      }, "primary")));
+    }
 
-    if (domain && !site.enabled) nodes.push(field("Xác nhận thay ứng dụng SFU khi website đang tạm dừng",
+    const nodes = [dateFields(site), connection, versions, sfu, advanced,
+      field("Cho phép sử dụng Live", "siteEnabled", { type: "checkbox", checked: site.enabled })];
+    if (!site.enabled) nodes.push(field("Xác nhận thay ứng dụng SFU chính khi website đang tạm dừng",
       "replaceApp", { type: "checkbox" }));
     if (site.connected) {
       nodes.push(controls(action("Thu hồi kết nối VPS", async () => {
@@ -179,22 +273,19 @@ export const dashboardScript = String.raw`(function startDashboard() {
         await showSites();
       })));
     }
-    openEditor(domain ? "Chỉnh sửa " + domain : "Thêm website", nodes, { label: "Lưu website", async run(data) {
-      const selected = String(data.get("domain")).trim().toLowerCase();
+    openEditor(domain, nodes, { label: "Lưu website", async run(data) {
       const payload = {
-        appId: data.get("appId"), appSecret: data.get("appSecret"), enabled: data.has("enabled"),
-        registeredOn: data.get("registeredOn"), expiresOn: data.get("expiresOn") || null, replaceApp: data.has("replaceApp"),
+        ...datesPayload(data), revision: site.revision, enabled: data.has("siteEnabled"), replaceApp: data.has("replaceApp"),
+        sfus: sfus.values().filter(item => item.appId).map(item => ({ ...item, weight: Number(item.weight) })),
+        recording: { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30,
+          recorders: recorders.values().filter(item => item.origin) },
       };
-      if (recordingChanged) {
-        payload.recording = { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30 };
-        if (data.get("r2Bucket")) payload.recording.storage = { account: data.get("r2Account"), bucket: data.get("r2Bucket"),
-          access: data.get("r2Access"), secret: data.get("r2Secret") };
-        if (data.get("recorderOrigin")) payload.recording.recorder = { origin: data.get("recorderOrigin"), token: data.get("recorderToken") };
-      }
-      await api(sitePath(selected), "PUT", payload);
-      closeEditor();
+      if (data.get("r2Bucket")) payload.recording.storage = { account: data.get("r2Account"), bucket: data.get("r2Bucket"),
+        access: data.get("r2Access"), secret: data.get("r2Secret") };
+      await api(sitePath(domain), "PUT", payload);
       await showSites();
-      say("main-feedback", "Đã lưu " + selected + ".", true);
+      await editSite(domain);
+      say("dialog-feedback", "Đã lưu " + domain + ".", true);
     } });
   }
 
@@ -237,7 +328,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
       element("p", "Dùng bản sao cấu hình đã tải xuống cho tên miền chưa có trên Worker này.", "hint"),
     ], { label: "Khôi phục", async run(data) {
       const file = data.get("file");
-      if (file.size > 32768) throw new Error("Tệp cấu hình vượt quá 32 KB.");
+      if (file.size > 131072) throw new Error("Tệp cấu hình vượt quá 128 KB.");
       const backup = JSON.parse(await file.text());
       if (typeof backup.domain !== "string") throw new Error("Tệp thiếu tên miền website.");
       await api(sitePath(backup.domain) + "/restore", "POST", backup);
@@ -314,6 +405,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     byId("header-actions").hidden = false;
     byId("nav").hidden = user.mustChange;
     byId("accounts-tab").hidden = user.role !== "admin";
+    byId("publish-release").hidden = user.role !== "admin";
     if (user.mustChange) password();
     else await showTab(state.tab);
   }
@@ -327,7 +419,8 @@ export const dashboardScript = String.raw`(function startDashboard() {
   bind("close-editor", closeEditor);
   bind("password-button", password);
   bind("logout", async () => { await api("/v1/admin/session/logout", "POST"); location.reload(); });
-  bind("new-site", () => editSite());
+  bind("new-site", addSite);
+  bind("publish-release", publishRelease);
   bind("new-account", () => accountEditor());
   bind("websites-tab", () => showTab("websites"));
   bind("accounts-tab", () => showTab("accounts"));

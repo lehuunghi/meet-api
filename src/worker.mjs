@@ -1,55 +1,49 @@
-import { credentialPattern, equal, hash, identifierPattern, installationSecret, normalizeDomain, seal, unseal } from "./security.mjs";
+import { credentialPattern, equal, hash, installationSecret, normalizeDomain, seal, unseal } from "./security.mjs";
 import { bearer, error, json, jsonBody, limitedBody } from "./http.mjs";
 import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
 import { adminBackups, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
 import { serveDashboard } from "./dashboard.mjs";
+import { publicRecording, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
 
 const challengePath = "/.well-known/meet-api-enrollment";
 const sessionPath = /^\/v1\/sfu\/apps\/([a-zA-Z0-9_-]{1,128})\/sessions\/([a-zA-Z0-9_-]{1,128})(?:\/(tracks\/(?:new|close|update)|renegotiate))?$/;
-const storageModes = new Set(["none", "browser", "cluster", "cloudflare"]);
-const secretValue = value => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\s\u0000-\u001f]/.test(value);
 
 async function getSite(env, field, value) {
   const sql = field === "id" ? "SELECT * FROM sites WHERE id = ?" : "SELECT * FROM sites WHERE domain = ?";
   return env.DB.prepare(sql).bind(value).first();
 }
 
-function validateSettings(input, previous) {
-  const recording = input.recording ?? { mode: "none" };
-  if (!storageModes.has(recording.mode)) return null;
-  const retentionDays = recording.retentionDays ?? 30;
-  if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650) return null;
-  let storage = null;
-  if (recording.storage) {
-    const { account, bucket } = recording.storage;
-    const keepKeys = previous?.storage?.account === account && previous?.storage?.bucket === bucket;
-    const access = recording.storage.access || (keepKeys ? previous.storage.access : null);
-    const secret = recording.storage.secret || (keepKeys ? previous.storage.secret : null);
-    if (!/^[a-f0-9]{32}$/.test(account ?? "") || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket ?? "") ||
-        !secretValue(access) || !secretValue(secret)) return null;
-    storage = { account, bucket, access, secret };
-  }
-  if (recording.mode !== "none" && !storage) return null;
-  let recorder = null;
-  if (recording.mode === "cloudflare") {
-    let origin;
-    try { origin = new URL(recording.recorder?.origin ?? ""); } catch { return null; }
-    const token = recording.recorder?.token || (previous?.recorder?.origin === origin.origin ? previous.recorder.token : null);
-    if (origin.protocol !== "https:" || !normalizeDomain(origin.hostname) ||
-        origin.href !== origin.origin + "/" || !credentialPattern.test(token ?? "")) return null;
-    recorder = { origin: origin.origin, token };
-  }
-  return { mode: recording.mode, retentionDays, storage, recorder };
+function latestRelease(env) {
+  return env.DB.prepare("SELECT version, install_url AS installUrl FROM website_release WHERE id = 1").first();
 }
 
 async function admin(request, env, path) {
-  if (!await adminIdentity(request, env)) return error(403, "Cần đăng nhập quản trị.");
+  const person = await adminIdentity(request, env);
+  if (!person) return error(403, "Cần đăng nhập quản trị.");
+  if (path === "/v1/admin/release") {
+    if (request.method === "GET") return json({ release: await latestRelease(env) ?? null });
+    if (request.method !== "PUT" || person.role !== "admin") return error(403, "Chỉ quản trị viên có thể công bố bản phát hành.");
+    const { version, installUrl } = await jsonBody(request);
+    let url;
+    try { url = new URL(installUrl); } catch { return error(400, "Địa chỉ bộ cài chưa hợp lệ."); }
+    if (typeof version !== "string" || !versionPattern.test(version) ||
+        url.protocol !== "https:" || !normalizeDomain(url.hostname) || url.username || url.password ||
+        url.search || url.hash || !url.pathname.endsWith("/install.sh")) {
+      return error(400, "Nhập mã commit 40 ký tự và đường dẫn HTTPS của install.sh.");
+    }
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO website_release(id, version, install_url) VALUES (1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET version = excluded.version, install_url = excluded.install_url`).bind(version, url.href),
+      env.DB.prepare("UPDATE sites SET requested_version = NULL, update_error = NULL WHERE requested_version <> ?").bind(version),
+    ]);
+    return json({ version, installUrl: url.href });
+  }
   if (path === "/v1/admin/sites" && request.method === "GET") {
     const url = new URL(request.url);
     const after = normalizeDomain(url.searchParams.get("after"));
     const search = (url.searchParams.get("q") ?? "").trim().toLowerCase().slice(0, 253);
-    const { results } = await env.DB.prepare(`SELECT domain, app_id, enabled, registered_on, expires_on,
+    const { results } = await env.DB.prepare(`SELECT domain, app_id, enabled, registered_on, expires_on, installed_version,
       credential_hash IS NOT NULL AS connected, config_backup_day, vps_backup_at FROM sites
       WHERE domain > ? AND instr(domain, ?) > 0 ORDER BY domain LIMIT 101`).bind(after, search).all();
     return json({ sites: results.slice(0, 100).map(site => ({ ...site, expired: expired(site) })),
@@ -58,6 +52,15 @@ async function admin(request, env, path) {
   const domain = normalizeDomain(path.split("/")[4] ?? "");
   if (!domain) return error(400, "Invalid domain");
   const site = await getSite(env, "domain", domain);
+  if (path === "/v1/admin/sites/" + domain + "/update" && request.method === "POST") {
+    if (!site?.credential_hash) return error(409, "Kết nối VPS trước khi yêu cầu cập nhật.");
+    const release = await latestRelease(env);
+    if (!release) return error(409, "Chưa công bố phiên bản website.");
+    if (site.installed_version === release.version) return json({ current: true, version: release.version });
+    await env.DB.prepare("UPDATE sites SET requested_version = ?, update_error = NULL WHERE id = ?")
+      .bind(release.version, site.id).run();
+    return json({ queued: true, version: release.version }, 202);
+  }
   const backupPrefix = "/v1/admin/sites/" + domain + "/backups";
   if (path === backupPrefix || path.startsWith(backupPrefix + "/")) {
     if (!site) return error(404, "Không tìm thấy website.");
@@ -76,7 +79,7 @@ async function admin(request, env, path) {
   }
   if (path === "/v1/admin/sites/" + domain + "/restore" && request.method === "POST") {
     if (site) return error(409, "Website already exists");
-    const backup = await jsonBody(request, 32768);
+    const backup = await jsonBody(request, 131072);
     if (backup.version !== 1 || backup.domain !== domain || typeof backup.snapshot !== "string") {
       return error(400, "Invalid site backup");
     }
@@ -87,11 +90,13 @@ async function admin(request, env, path) {
       return error(400, "Cannot authenticate site backup");
     }
     try {
+      const config = await unseal(restored.sealed_config, restored.id, await installationSecret(env, "SITE_CONFIG_KEY"));
+      const ids = JSON.stringify(siteSFUs(restored, config).map(entry => entry.appId));
       await env.DB.prepare(`INSERT INTO sites
-        (id, domain, app_id, r2_namespace, sealed_config, credential_hash, enabled, revision, registered_on, expires_on)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(restored.id, domain, restored.app_id, restored.r2_namespace,
+        (id, domain, app_id, r2_namespace, sealed_config, credential_hash, enabled, revision, registered_on, expires_on, sfu_app_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(restored.id, domain, restored.app_id, restored.r2_namespace,
         restored.sealed_config, restored.credential_hash, restored.enabled, restored.revision,
-        restored.registered_on ?? null, restored.expires_on ?? null).run();
+        restored.registered_on ?? null, restored.expires_on ?? null, ids).run();
     } catch (cause) {
       if (String(cause).includes("UNIQUE constraint")) return error(409, "Website resources already assigned");
       throw cause;
@@ -102,52 +107,63 @@ async function admin(request, env, path) {
   if (request.method === "GET") {
     if (!site) return error(404, "Website not found");
     const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
-    const { mode, retentionDays, storage, recorder } = config.recording;
+    const sfus = siteSFUs(site, config).map(({ appId, enabled, weight }) => ({ appId, enabled, weight }));
+    const origin = new URL(request.url).origin;
     return json({ id: site.id, domain, enabled: !!site.enabled, connected: !!site.credential_hash, revision: site.revision,
-      appId: site.app_id, registeredOn: site.registered_on, expiresOn: site.expires_on, expired: expired(site),
-      recording: { mode, retentionDays, storage: storage && { account: storage.account, bucket: storage.bucket },
-        recorder: recorder && { origin: recorder.origin } } });
+      appId: sfus[0]?.appId ?? null, sfus, registeredOn: site.registered_on, expiresOn: site.expires_on, expired: expired(site),
+      connection: { origin, enrollment: origin + "/v1/enroll", config: origin + "/v1/config" },
+      version: { installed: site.installed_version, lastSeen: site.last_seen_at, requested: site.requested_version,
+        error: site.update_error, release: await latestRelease(env) ?? null },
+      recording: publicRecording(config.recording) });
   }
-  if (request.method !== "PUT") return error(405, "Method not allowed");
-  const input = await jsonBody(request);
+  if (!["PUT", "POST"].includes(request.method)) return error(405, "Method not allowed");
+  if (request.method === "POST" && site) return error(409, "Tên miền đã được đăng ký.");
+  const input = await jsonBody(request, 32768);
+  if (input.revision !== undefined && input.revision !== site?.revision) {
+    return error(409, "Website đã được thay đổi. Hãy mở lại chi tiết rồi thử lại.");
+  }
   const configKey = await installationSecret(env, "SITE_CONFIG_KEY");
   const saved = site && await unseal(site.sealed_config, site.id, configKey);
-  const appId = input.appId ?? site?.app_id;
-  const appSecret = input.appSecret || (appId === site?.app_id ? saved?.appSecret : null);
-  const recording = saved && input.recording === undefined ? saved.recording : validateSettings(input, saved?.recording);
+  const sfus = readSFUs(input, saved ? siteSFUs(site, saved) : [], site);
+  if (sfus === false) return error(409, "Tạm dừng Live và xác nhận thay SFU chính trước khi thay hoặc xóa cấu hình.");
+  const recording = saved && input.recording === undefined ? saved.recording : readRecording(input, saved?.recording);
   const registeredOn = input.registeredOn ?? (site ? site.registered_on : localDate());
   const expiresOn = input.expiresOn === undefined ? (site?.expires_on ?? null) : (input.expiresOn === "" ? null : input.expiresOn);
   if ((registeredOn !== null && !validDate(registeredOn)) ||
       (expiresOn !== null && (!validDate(expiresOn) || (registeredOn && expiresOn < registeredOn)))) {
     return error(400, "Ngày hết hạn phải bằng hoặc sau ngày đăng ký.");
   }
-  if (!identifierPattern.test(appId ?? "") || !secretValue(appSecret) || !recording ||
+  if (!sfus || !recording ||
       (input.enabled !== undefined && typeof input.enabled !== "boolean")) return error(400, "Invalid site configuration");
+  const savedRecorders = saved?.recording.recorders ?? (saved?.recording.recorder ? [saved.recording.recorder] : []);
+  const nextRecorders = recording.recorders ?? (recording.recorder ? [recording.recorder] : []);
+  if (site?.enabled && savedRecorders.some(node => !nextRecorders.some(entry => entry.origin === node.origin))) {
+    return error(409, "Tạm dừng Live trước khi gỡ hoặc thay máy ghi Cloudflare.");
+  }
   if (recording.storage && recording.storage.bucket === env.BACKUP_BUCKET_NAME) {
     return error(409, "Kho R2 sao lưu trung tâm được dành riêng, hãy chọn bucket video khác.");
   }
-  if (site && site.app_id !== appId && !(input.replaceApp === true && !site.enabled && input.enabled === false)) {
-    return error(409, "Disable Live before explicitly replacing the SFU application");
-  }
   const id = site?.id ?? crypto.randomUUID().replaceAll("-", "");
-  const sealed = await seal({ appSecret, recording }, id, configKey);
+  const appId = sfus[0]?.appId ?? ("pending-" + id);
+  const appIds = JSON.stringify(sfus.map(entry => entry.appId));
+  const sealed = await seal({ appSecret: sfus[0]?.appSecret ?? null, sfus, recording }, id, configKey);
   const bucket = recording.storage ? recording.storage.account + "/" + recording.storage.bucket : null;
   const enabled = input.enabled === undefined ? (site?.enabled ?? 1) : Number(input.enabled);
   try {
     if (site) {
-      const changed = await env.DB.prepare(`UPDATE sites SET app_id = ?, sealed_config = ?, r2_namespace = ?, enabled = ?,
+      const changed = await env.DB.prepare(`UPDATE sites SET app_id = ?, sfu_app_ids = ?, sealed_config = ?, r2_namespace = ?, enabled = ?,
         registered_on = ?, expires_on = ?, revision = revision + 1 WHERE id = ? AND revision = ?`)
-        .bind(appId, sealed, bucket, enabled, registeredOn, expiresOn, id, site.revision).run();
+        .bind(appId, appIds, sealed, bucket, enabled, registeredOn, expiresOn, id, site.revision).run();
       if (!changed.meta.changes) return error(409, "Website configuration changed; retry with current settings");
     } else {
-      await env.DB.prepare(`INSERT INTO sites (id, domain, app_id, r2_namespace, sealed_config, enabled, registered_on, expires_on)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, domain, appId, bucket, sealed, enabled, registeredOn, expiresOn).run();
+      await env.DB.prepare(`INSERT INTO sites (id, domain, app_id, sfu_app_ids, r2_namespace, sealed_config, enabled, registered_on, expires_on)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, domain, appId, appIds, bucket, sealed, enabled, registeredOn, expiresOn).run();
     }
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint")) return error(409, "Domain, SFU application or R2 bucket already assigned");
     throw cause;
   }
-  return json({ id, domain, appId, registeredOn, expiresOn }, site ? 200 : 201);
+  return json({ id, domain, appId: sfus[0]?.appId ?? null, registeredOn, expiresOn }, site ? 200 : 201);
 }
 
 async function enroll(request, env, outbound) {
@@ -192,10 +208,12 @@ async function sfu(request, match, site, env, outbound) {
   const [, app, session, operation] = match;
   if (expired(site)) return error(403, "Tên miền đã hết hạn sử dụng Meet.");
   if (!site.enabled) return error(403, "Live disabled");
-  if (app !== site.app_id) return error(403, "SFU application belongs to a different website");
   if (!sfuAllowed(request.method, session, operation)) return error(405, "Method not allowed");
   const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
-  const headers = { Authorization: "Bearer " + config.appSecret, "Content-Type": "application/json" };
+  const provider = siteSFUs(site, config).find(entry => entry.appId === app);
+  if (!provider) return error(403, "SFU application belongs to a different website");
+  if (session === "new" && !provider.enabled) return error(403, "SFU is disabled for new sessions");
+  const headers = { Authorization: "Bearer " + provider.appSecret, "Content-Type": "application/json" };
   const body = request.method === "GET" ? undefined : await limitedBody(request, 2 << 20);
   const path = "apps/" + app + "/sessions/" + session + (operation ? "/" + operation : "");
   const response = await outbound("https://rtc.live.cloudflare.com/v1/" + path, {
@@ -216,10 +234,10 @@ export async function handle(request, env, outbound = fetch) {
       if (dashboard) return dashboard;
     }
     if (path === "/healthz" && request.method === "GET") {
-      await env.DB.prepare("SELECT id FROM sites LIMIT 1").first();
+      await env.DB.prepare("SELECT id, sfu_app_ids FROM sites LIMIT 1").first();
       return json({ status: "ok" });
     }
-    if (path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/")) return await admin(request, env, path);
+    if (path === "/v1/admin/release" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/")) return await admin(request, env, path);
     if (path === "/v1/admin/setup" || path.startsWith("/v1/admin/session/") ||
         path === "/v1/admin/accounts" || path.startsWith("/v1/admin/accounts/")) {
       return await accounts(request, env, path);
@@ -227,8 +245,9 @@ export async function handle(request, env, outbound = fetch) {
     if (path === "/v1/enroll" && request.method === "POST") return await enroll(request, env, outbound);
     const match = sessionPath.exec(path);
     const isConfig = path === "/v1/config" && request.method === "GET";
+    const isHeartbeat = path === "/v1/client-status" && request.method === "POST";
     const isBackup = path === "/v1/site-backups" || path.startsWith("/v1/site-backups/");
-    if (!(match || isConfig || isBackup)) return error(404, "Not found");
+    if (!(match || isConfig || isBackup || isHeartbeat)) return error(404, "Not found");
     const token = bearer(request);
     const id = request.headers.get("X-Meet-Site") ?? "";
     if (!token || !/^[a-f0-9]{32}$/.test(id)) return error(401, "Website authentication required");
@@ -236,9 +255,25 @@ export async function handle(request, env, outbound = fetch) {
     if (!site || !equal(site.credential_hash, await hash(token))) return error(401, "Website authentication failed");
     if (match) return await sfu(request, match, site, env, outbound);
     if (isBackup) return await uploadBackup(request, env, site, path.split("/").slice(3));
+    if (isHeartbeat) {
+      const { version, updateError } = await jsonBody(request, 1024);
+      if (typeof version !== "string" || !versionPattern.test(version) ||
+          (updateError !== undefined && !["busy", "failed", "release"].includes(updateError))) {
+        return error(400, "Invalid website version status");
+      }
+      await env.DB.prepare(`UPDATE sites SET installed_version = ?, last_seen_at = ?, update_error = ?,
+        requested_version = CASE WHEN requested_version = ? THEN NULL ELSE requested_version END
+        WHERE id = ?`).bind(version, Math.floor(Date.now() / 1000), updateError ?? null, version, site.id).run();
+      return json({ ok: true });
+    }
     const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
-    return json({ id: site.id, domain: site.domain, enabled: !!site.enabled && !expired(site), revision: site.revision,
-      appId: site.app_id, expiresOn: site.expires_on, recording: config.recording, backupRequestedAt: site.backup_requested_at });
+    const sfus = siteSFUs(site, config).map(({ appId, weight, enabled }) => ({ appId, weight, enabled }));
+    const latest = site.requested_version ? await latestRelease(env) : null;
+    const live = !!site.enabled && !expired(site);
+    return json({ id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
+      liveEnabled: live && sfus.some(entry => entry.enabled), revision: site.revision,
+      appId: site.app_id, sfus, expiresOn: site.expires_on, recording: config.recording, backupRequestedAt: site.backup_requested_at,
+      update: latest?.version === site.requested_version ? latest : null });
   } catch (cause) {
     if (cause instanceof SyntaxError) return error(400, "Invalid JSON");
     if (cause instanceof RangeError) return error(413, "Request body too large");
