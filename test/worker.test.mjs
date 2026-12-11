@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { Script } from "node:vm";
 import { handle } from "../src/worker.mjs";
 import { hash } from "../src/security.mjs";
+import { expired, localDate } from "../src/dates.mjs";
 
 const token = "a".repeat(64);
 const other = "b".repeat(64);
@@ -13,16 +15,18 @@ const providerSecret = "private-sfu-secret";
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(readFileSync(new URL("../migrations/0001_sites.sql", import.meta.url), "utf8"));
+  sqlite.exec(readFileSync(new URL("../migrations/0002_management.sql", import.meta.url), "utf8"));
   const DB = { prepare(sql) {
     const statement = sqlite.prepare(sql);
     return { bind(...args) {
       return {
         async first() { return statement.get(...args); },
+        async all() { return { results: statement.all(...args) }; },
         async run() { return { meta: statement.run(...args) }; },
       };
-    }, async first() { return statement.get(); } };
-  } };
-  const env = { DB, ADMIN_TOKEN: adminToken, SITE_CONFIG_KEY: "d".repeat(64) };
+    }, async first() { return statement.get(); }, async all() { return { results: statement.all() }; } };
+  }, async batch(statements) { return Promise.all(statements.map(statement => statement.run())); } };
+  const env = { DB, ADMIN_TOKEN: adminToken, SITE_CONFIG_KEY: "d".repeat(64), AUTH_PEPPER: "e".repeat(64) };
   let proof = "";
   const calls = [];
   const outbound = async (url, options) => {
@@ -33,16 +37,16 @@ function createTestWorker() {
     assert.equal(options.headers.Authorization, "Bearer " + providerSecret);
     return Response.json({ sessionId: "session1" });
   };
-  function call(path, method, auth, body, site = "") {
+  function call(path, method, auth, body, site = "", headers = {}) {
     return handle(new Request("https://meet.example.org" + path, {
       method,
-      headers: { Authorization: "Bearer " + auth, "X-Meet-Site": site },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { Authorization: "Bearer " + auth, "X-Meet-Site": site, ...headers },
+      body: body === undefined || body instanceof Uint8Array ? body : JSON.stringify(body),
     }), env, outbound);
   }
   const admin = (domain, body) => call("/v1/admin/sites/" + domain, "PUT", adminToken, body);
   const enroll = (domain, credential) => call("/v1/enroll", "POST", "", { domain, credential });
-  return { sqlite, calls, call, admin, enroll, setProof: value => { proof = value; } };
+  return { sqlite, env, calls, call, admin, enroll, setProof: value => { proof = value; } };
 }
 
 test("enrollment proves ownership and keeps SFU credentials central", async t => {
@@ -98,6 +102,9 @@ test("R2 buckets are reserved per website and credentials stay site-scoped", asy
     mode: "cloudflare", recorder: { origin: "https://recorder.example.org", token },
     storage: { account: "1".repeat(32), bucket: "school-one", access: "site-access", secret: "site-secret" },
   } };
+  worker.env.BACKUP_BUCKET_NAME = "school-one";
+  assert.equal((await worker.admin("school1.edu.vn", config)).status, 409);
+  worker.env.BACKUP_BUCKET_NAME = "central-backup";
   assert.equal((await worker.admin("school1.edu.vn", config)).status, 201);
   assert.equal((await worker.admin("school2.edu.vn", { ...config, appId: "beta" })).status, 409);
   worker.setProof(await hash(token));
@@ -138,4 +145,138 @@ test("a disabled site stays disabled when rotating keys and requires explicit SF
   const site = await status.json();
   assert.equal(site.appId, "beta");
   assert.equal(site.enabled, false);
+});
+
+test("the expiry date includes the full day in Vietnam and can be extended", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const app = { appId: "alpha", appSecret: providerSecret, registeredOn: "2000-01-01" };
+  const site = await (await worker.admin(domain, app)).json();
+  worker.setProof(await hash(token));
+  await worker.enroll(domain, token);
+  assert.equal((await worker.admin(domain, { expiresOn: "2024-02-30" })).status, 400);
+  assert.equal((await worker.admin(domain, { expiresOn: "2000-01-02" })).status, 200);
+  const config = await worker.call("/v1/config", "GET", token, undefined, site.id);
+  assert.equal((await config.json()).enabled, false);
+  assert.equal((await worker.call("/v1/sfu/apps/alpha/sessions/new", "POST", token, undefined, site.id)).status, 403);
+  const date = localDate(new Date("2026-12-31T16:59:59Z"));
+  assert.equal(date, "2026-12-31");
+  assert.equal(expired({ expires_on: date }, date), false);
+  assert.equal(expired({ expires_on: date }, localDate(new Date("2026-12-31T17:00:00Z"))), true);
+  assert.equal((await worker.admin(domain, { expiresOn: "2099-01-01" })).status, 200);
+  assert.equal((await worker.call("/v1/sfu/apps/alpha/sessions/new", "POST", token, undefined, site.id)).status, 200);
+});
+
+test("admins use secure sessions and operators must change temporary passwords", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const platform = "/v1/admin/accounts";
+  const session = "/v1/admin/session/";
+  const login = (username, password, headers = {}) => worker.call(session + "login", "POST", "", { username, password },
+    "", { Origin: "https://meet.example.org", ...headers });
+  const browser = (path, method, cookie, body, origin = "https://meet.example.org") =>
+    worker.call(path, method, "", body, "", { Cookie: cookie, Origin: origin });
+  const oldPassword = "temporary-password-41";
+  const newPassword = "my-new-password-414";
+  assert.equal((await worker.call(platform, "POST", adminToken, { username: "admin", role: "admin",
+    password: oldPassword, mustChange: false })).status, 201);
+  assert.equal((await login("admin", oldPassword, { Origin: "https://elsewhere.example.org" })).status, 403);
+  const admin = await login("admin", oldPassword);
+  assert.equal(admin.status, 200);
+  assert.match(admin.headers.get("Set-Cookie"), /HttpOnly; SameSite=Strict/);
+  const adminCookie = admin.headers.get("Set-Cookie").split(";")[0];
+  assert.equal((await browser(platform, "POST", adminCookie, { username: "operator", role: "operator",
+    password: oldPassword })).status, 201);
+  const operatorCookie = (await login("operator", oldPassword)).headers.get("Set-Cookie").split(";")[0];
+  assert.equal((await browser("/v1/admin/sites", "GET", operatorCookie)).status, 403);
+  const changed = await browser(session + "password", "POST", operatorCookie, { current: oldPassword, password: newPassword });
+  assert.equal(changed.status, 200);
+  assert.equal((await browser(session + "me", "GET", operatorCookie)).status, 401);
+  const newCookie = changed.headers.get("Set-Cookie").split(";")[0];
+  assert.equal((await browser("/v1/admin/sites", "GET", newCookie)).status, 200);
+  assert.equal((await browser(platform, "GET", newCookie)).status, 403);
+  assert.equal((await browser(platform + "/operator", "PATCH", adminCookie, { enabled: false }, "https://elsewhere.example.org")).status, 401);
+  assert.equal((await browser(platform + "/operator", "PATCH", adminCookie, { enabled: false })).status, 200);
+  assert.equal((await browser(session + "me", "GET", newCookie)).status, 401);
+
+  const page = await worker.call("/admin", "GET", "");
+  assert.match(page.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+  assert.match(await page.text(), /Đăng nhập quản trị/);
+  const script = await (await worker.call("/admin/app.js", "GET", "")).text();
+  assert.doesNotThrow(() => new Script(script));
+});
+
+function testR2() {
+  const objects = new Map();
+  const uploads = new Map();
+  async function put(key, body) {
+    const buffer = Buffer.from(body);
+    const object = { key, buffer, size: buffer.byteLength, uploaded: new Date() };
+    objects.set(key, object);
+    return object;
+  }
+  function resumeMultipartUpload(key, uploadId) {
+    const parts = uploads.get(uploadId);
+    return {
+      uploadId,
+      async uploadPart(partNumber, data) {
+        parts.set(partNumber, Buffer.from(data));
+        return { partNumber, etag: String(partNumber) };
+      },
+      async complete(list) {
+        uploads.delete(uploadId);
+        return put(key, Buffer.concat(list.map(part => parts.get(part.partNumber))));
+      },
+      async abort() { uploads.delete(uploadId); },
+    };
+  }
+  return {
+    put,
+    async head(key) { return objects.get(key) ?? null; },
+    async get(key) {
+      const object = objects.get(key);
+      return object ? { ...object, body: object.buffer } : null;
+    },
+    async list({ prefix }) {
+      return { objects: Array.from(objects.values()).filter(object => object.key.startsWith(prefix)), truncated: false };
+    },
+    resumeMultipartUpload,
+    async createMultipartUpload(key) {
+      const uploadId = crypto.randomUUID();
+      uploads.set(uploadId, new Map());
+      return resumeMultipartUpload(key, uploadId);
+    },
+  };
+}
+
+test("R2 keeps separate configuration and VPS archives for each domain", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  worker.env.BACKUPS = testR2();
+  await worker.admin("school1.edu.vn", { appId: "alpha", appSecret: providerSecret });
+  await worker.admin("school2.edu.vn", { appId: "beta", appSecret: providerSecret });
+  worker.setProof(await hash(token));
+  const { id } = await (await worker.enroll("school1.edu.vn", token)).json();
+  worker.setProof(await hash(other));
+  const { id: second } = await (await worker.enroll("school2.edu.vn", other)).json();
+  const configPath = "/v1/admin/sites/school1.edu.vn/backups";
+  assert.equal((await worker.call(configPath, "POST", adminToken, { kind: "vps" })).status, 202);
+  const snapshot = await worker.call(configPath, "POST", adminToken, { kind: "config" });
+  assert.equal(snapshot.status, 201);
+  const { name } = await snapshot.json();
+  const downloaded = await worker.call(configPath + "/config/" + name, "GET", adminToken);
+  assert.equal(downloaded.status, 200);
+  assert.ok(!(await downloaded.text()).includes(providerSecret));
+  assert.equal((await worker.call("/v1/admin/sites/school2.edu.vn/backups/config/" + name, "GET", adminToken)).status, 404);
+  const response = await worker.call("/v1/site-backups", "POST", token, undefined, id);
+  const upload = "/v1/site-backups/" + (await response.json()).id;
+  assert.equal((await worker.call(upload + "/parts/1", "PUT", other, new Uint8Array([1]), second)).status, 404);
+  const part = await (await worker.call(upload + "/parts/1", "PUT", token, new Uint8Array([1, 2, 3]), id)).json();
+  assert.equal((await worker.call(upload + "/complete", "POST", token, { parts: [part] }, id)).status, 200);
+  assert.equal((await worker.call(upload + "/complete", "POST", token, { parts: [part] }, id)).status, 200);
+  const backups = (await (await worker.call(configPath, "GET", adminToken)).json()).items;
+  assert.deepEqual(backups.map(item => item.kind), ["config", "vps"]);
+  const vps = await worker.call(configPath + "/vps/" + backups[1].name, "GET", adminToken);
+  assert.deepEqual(new Uint8Array(await vps.arrayBuffer()), new Uint8Array([1, 2, 3]));
 });

@@ -10,3 +10,13 @@ binding = "DB"
 database_name = "meet-api"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BACKUPS"
+bucket_name = "meet-api-backups"
+
+[triggers]
+crons = ["*/30 * * * *"]
+
+[vars]
+BACKUP_BUCKET_NAME = "meet-api-backups"

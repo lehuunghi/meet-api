@@ -10,11 +10,27 @@ Một Cloudflare Worker quản lý Live cho nhiều website. Mỗi VPS khách ch
 
 Tài khoản, lớp, môn, điểm danh và kết quả thuộc cơ sở dữ liệu website. Worker xác thực website, giới hạn SFU theo ứng dụng đã được cấp. Lõi Go tiếp tục kiểm tra quyền vào lớp của từng người.
 
-## Cài Worker
+## Triển khai Worker từ GitHub Actions
+
+Sau khi chuẩn bị quyền Cloudflare một lần, vào **Actions → Triển khai Meet API lên Cloudflare → Run workflow**, chọn nhánh `main` và nhập tên miền chính. Workflow tự tạo hoặc dùng lại D1 và R2, áp dụng migration, gắn tên miền HTTPS và khởi tạo quản trị viên. Mở `https://TÊN-MIỀN/admin` để đăng nhập. Tên miền phải nằm trong một zone Cloudflare đang hoạt động của tài khoản đã cấu hình. Workflow giữ nguyên các tên miền đã có origin hoặc gắn với Worker khác. [Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+
+| GitHub Actions | Tên | Giá trị |
+| --- | --- | --- |
+| Variables | `CLOUDFLARE_ACCOUNT_ID` | ID tài khoản Cloudflare |
+| Secrets | `CLOUDFLARE_API_TOKEN` | Token có quyền Workers Scripts Write, D1 Write, Workers R2 Storage Write trên tài khoản, và Workers Routes Write, Zone Read, DNS Read trên zone đích |
+| Secrets | `MEET_ADMIN_TOKEN`, `MEET_SITE_CONFIG_KEY`, `MEET_AUTH_PEPPER` | Ba giá trị riêng, mỗi giá trị sinh bằng `openssl rand -hex 32` |
+| Secrets | `MEET_FIRST_ADMIN_PASSWORD` | Mật khẩu tạm của tài khoản quản trị đầu tiên, từ 12 đến 256 ký tự |
+| Variables tùy chọn | `MEET_FIRST_ADMIN_USERNAME` | Mặc định `admin` |
+| Variables tùy chọn | `MEET_WORKER_NAME`, `MEET_D1_NAME`, `MEET_BACKUP_BUCKET` | Tên tài nguyên sẵn có để dùng lại, mặc định lần lượt `meet-api`, `meet-api` và `meet-api-backups` |
+
+Khi nâng cấp, giữ nguyên tên tài nguyên, khóa mã hóa cấu hình và khóa mật khẩu đã dùng. Giá trị mật khẩu tạm chỉ dùng để tạo quản trị viên khi D1 chưa có quản trị viên hoạt động. Khi đăng nhập lần đầu, quản trị viên đặt mật khẩu mới. [Quyền triển khai của Cloudflare](https://developers.cloudflare.com/workers/authorization/workers/) · [GitHub Actions cho Worker](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)
+
+## Cài Worker thủ công
 
 1. Tạo D1, sao chép `wrangler.example.toml` thành `wrangler.toml`, điền ID D1 và tên miền Meet API trong `routes`.
-2. Tạo hai giá trị độc lập bằng `openssl rand -hex 32`. Đặt chúng vào `ADMIN_TOKEN` và `SITE_CONFIG_KEY` bằng `npx wrangler secret put TÊN_KHÓA`. Giữ bản khôi phục của `SITE_CONFIG_KEY` trong kho khóa vì khóa này cần cho cả bản xuất D1 lẫn bản sao lưu theo website.
-3. Chạy `npx wrangler d1 migrations apply meet-api --remote`, rồi `npx wrangler deploy`. Kiểm tra `GET /healthz`.
+2. Tạo bucket R2 riêng tư và gắn binding `BACKUPS`. Đặt `BACKUP_BUCKET_NAME` trùng với bucket này. Tạo ba giá trị độc lập bằng `openssl rand -hex 32` cho `ADMIN_TOKEN`, `SITE_CONFIG_KEY` và `AUTH_PEPPER`. Dùng `--secrets-file` với tệp bí mật lưu ngoài repository. Giữ bản khôi phục của hai khóa sau cho D1 và các bản sao theo website.
+3. Chạy `npx wrangler d1 migrations apply meet-api --remote`, rồi `npx wrangler deploy --secrets-file ĐƯỜNG_DẪN_TỆP_JSON`. Kiểm tra `GET /healthz`.
+4. Tạo quản trị viên ban đầu qua `POST /v1/admin/accounts` với Bearer `ADMIN_TOKEN` và JSON gồm `username`, `password` và `"role":"admin"`.
 
 Tạo một ứng dụng [Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/) cho từng website. Trên Worker, gọi `PUT /v1/admin/sites/<domain>` bằng Bearer `ADMIN_TOKEN` để chuẩn bị tên miền trước khi chạy bộ cài. Ví dụ cấu hình chạy Live:
 
@@ -23,6 +39,12 @@ Tạo một ứng dụng [Realtime SFU](https://developers.cloudflare.com/realti
 ```
 
 Giữ cấu hình có khóa trong tệp chỉ chủ đọc được. Có thể gửi tệp bằng `curl --json @site.json` cùng header xác thực tại máy quản trị. API chỉ gửi lại ID, tên miền và App ID. `GET` cùng đường dẫn cho biết website đã đăng ký kết nối hay chưa và phiên bản cấu hình.
+
+### Quản trị website và người dùng
+
+Trong `/admin`, quản trị viên có thể thêm, chỉnh sửa hoặc tìm tên miền, xem trạng thái kết nối, gia hạn, đổi cấu hình SFU và ghi hình, hoặc thu hồi kết nối VPS. **Ngày hết hạn** có hiệu lực hết ngày theo giờ Việt Nam. Qua ngày đó Worker từ chối mở phiên hoặc thao tác SFU mới và báo Live đã hết hạn. Dữ liệu trên VPS và quyền tải bản sao được giữ. Để trống ngày hết hạn nếu dùng vô thời hạn. Với dữ liệu nâng cấp chưa từng ghi ngày đăng ký, nhập ngày thật trong màn hình chỉnh sửa.
+
+Tài khoản **Quản trị viên** được tạo, khóa và đặt lại mật khẩu tài khoản khác. Tài khoản **Vận hành** quản lý tên miền và bản sao lưu. Mỗi tài khoản tự đổi mật khẩu. Đổi hoặc đặt lại mật khẩu sẽ thu hồi phiên cũ.
 
 ### Ghi hình riêng cho website
 
@@ -65,11 +87,15 @@ Nhập tên miền ở bước cuối. Cần trỏ DNS về VPS và cho phép HT
 
 ## Sao lưu và chuyển Worker
 
+Trong **Website → Sao lưu**, chọn **Sao lưu cấu hình** để ghi ngay vào R2, hoặc **Yêu cầu sao lưu VPS** để gửi yêu cầu cho bộ cài khách. Worker tạo bản sao cấu hình định kỳ theo tên miền. VPS cài bản mới chạy tác vụ sao lưu hằng ngày và kiểm tra yêu cầu từ trang quản trị mỗi 5 phút. Với VPS đã cài phiên bản trước, tải bộ cài mới và chạy `sudo bash meet-install.sh --enable-backup`.
+
+Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB, cấu hình ứng dụng, dịch vụ và gói web đang chạy, được mã hóa bằng `age` trước khi tải lên. Bản ghi video tiếp tục nằm trong kho R2 video riêng của website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
+
 - **Từng website.** Dùng `GET /v1/admin/sites/<domain>/backup` với Bearer admin để lấy cấu hình đã mã hóa. Gửi nguyên tệp đó vào `POST /v1/admin/sites/<domain>/restore` trên Worker mới có cùng `SITE_CONFIG_KEY` và một database đã áp dụng migration. Restore yêu cầu tên miền và các tài nguyên chưa có trong D1 đích. ID và thông tin kết nối của VPS được giữ qua lần chuyển.
 - **Toàn bộ trung tâm.** Xuất bằng `npx wrangler d1 export meet-api --remote --output meet-api.sql.backup`. Giữ cùng phiên bản mã và thông tin D1, R2, SFU, Worker Secrets. Khi tạo database đích hoàn toàn trống, nạp bằng `npx wrangler d1 execute meet-api --remote --file meet-api.sql.backup`. Xuất toàn DB chứa cả bảng migration, nên nhập vào D1 trống trước khi chạy migration mới.
 - **Cùng tài khoản Cloudflare.** Có thể dùng lại D1, R2 và SFU. Thử Worker mới trước khi chuyển tên miền API.
 - **Khác tài khoản Cloudflare.** Sao chép object R2 nếu thay bucket, chuẩn bị ứng dụng SFU và khóa mới. Sau khi kết thúc các buổi Live và ghi hình, đặt `enabled: false`, cập nhật với `replaceApp: true` và giữ `enabled: false` cho lần thay App ID. Sau khi VPS nhận cấu hình, bật lại Live. Giữ cùng tên miền Meet API để VPS tự tiếp tục đồng bộ.
-- **Di chuyển VPS.** Sao lưu SQL, cấu hình ứng dụng và thông tin kết nối của chính VPS. Nếu cấp VPS mới thay cho VPS đã mất, thu hồi kết nối cũ bằng `POST /v1/admin/sites/<domain>/reset` rồi chạy bộ cài trên VPS mới. Quy trình nhập lại dữ liệu website cần thực hiện riêng với bản sao lưu VPS.
+- **Di chuyển VPS.** Tải bản `.tar.gz.age` của tên miền và giải mã bằng `age -d -i /path/backup-identity.age -o website.tar.gz website.tar.gz.age`. Dùng thư mục tạm riêng để đọc gói. Khi thay VPS, hướng DNS về máy mới, thu hồi kết nối cũ rồi chạy bộ cài trên VPS mới. Dừng `meet-site`, nhập `database/meet_site.sql` vào MariaDB của **VPS đích**, chép dữ liệu cấu hình ứng dụng từ `var/lib/meet-site/config` với quyền sở hữu `meet-site` và khởi động dịch vụ. Giữ cấu hình dịch vụ và thông tin kết nối do bộ cài tạo trên VPS mới. Dùng cùng phiên bản ứng dụng khi phục hồi. Việc nhập SQL thay thế dữ liệu của database `meet_site` tại máy đích.
 
 ## Mở rộng website
 

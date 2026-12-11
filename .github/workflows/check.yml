@@ -17,4 +17,4 @@ jobs:
       - run: npm test
       - run: |
           for script in install/*.sh scripts/*.sh; do bash -n "$script" || exit; done
-          python3 -m py_compile install/sync.py scripts/prepare-runtime.py
+          python3 -m py_compile install/sync.py install/backup.py scripts/prepare-runtime.py

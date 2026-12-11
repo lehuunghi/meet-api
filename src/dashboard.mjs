@@ -1,0 +1,91 @@
+import { startDashboard } from "./dashboard-client.mjs";
+import { dashboardStyles } from "./dashboard-style.mjs";
+
+const html = `<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>Quản trị Meet API</title>
+<link rel="stylesheet" href="/admin/style.css">
+<script type="module" src="/admin/app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="top-inner">
+    <a class="brand" href="/admin"><span aria-hidden="true"></span>Meet API</a>
+    <nav id="nav" hidden aria-label="Quản trị">
+      <button id="websites-tab" class="tab" type="button" aria-current="page">Website</button>
+      <button id="accounts-tab" class="tab" type="button" hidden>Tài khoản</button>
+    </nav>
+    <div class="header-actions" id="header-actions" hidden>
+      <button type="button" id="password-button" class="quiet">Đổi mật khẩu</button>
+      <button type="button" id="logout">Đăng xuất</button>
+    </div>
+  </div>
+</header>
+<main>
+  <section id="sign-in" class="login" hidden aria-labelledby="sign-in-title">
+    <h1 id="sign-in-title">Đăng nhập quản trị</h1>
+    <form id="login-form">
+      <label>Tên đăng nhập<input name="username" autocomplete="username" required></label>
+      <label>Mật khẩu<input type="password" name="password" autocomplete="current-password" required></label>
+      <p class="feedback" id="login-feedback" role="status"></p>
+      <button class="primary">Đăng nhập</button>
+    </form>
+  </section>
+  <section id="websites" hidden>
+    <div class="section-head">
+      <div><h1>Website</h1><p>Quản lý quyền Live và sao lưu theo tên miền.</p></div>
+      <div class="actions"><button type="button" id="restore-button">Khôi phục cấu hình</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
+    </div>
+    <div class="panel">
+      <form id="search-form" class="toolbar">
+        <label class="search-label">Tìm tên miền<input name="q" type="search" placeholder="Ví dụ truong.edu.vn"></label>
+        <button type="submit">Tìm</button>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Sao lưu VPS</th><th scope="col">Thao tác</th></tr></thead>
+          <tbody id="site-list"></tbody>
+        </table>
+      </div>
+      <p class="empty" id="sites-empty" hidden>Chưa có website phù hợp.</p>
+      <div class="panel-end"><button type="button" id="more-sites" hidden>Tải thêm</button></div>
+    </div>
+  </section>
+  <section id="accounts" hidden>
+    <div class="section-head">
+      <div><h1>Tài khoản</h1><p>Phân quyền cho người quản trị Meet API.</p></div>
+      <button type="button" class="primary" id="new-account">Thêm tài khoản</button>
+    </div>
+    <div class="panel table-wrap"><table>
+      <thead><tr><th scope="col">Tên đăng nhập</th><th scope="col">Vai trò</th><th scope="col">Trạng thái</th><th scope="col">Đăng nhập gần nhất</th><th scope="col">Thao tác</th></tr></thead>
+      <tbody id="account-list"></tbody>
+    </table></div>
+  </section>
+  <p class="feedback main-feedback" id="main-feedback" role="status"></p>
+</main>
+<dialog id="editor" aria-labelledby="dialog-title">
+  <div class="dialog-inner">
+    <div class="dialog-head"><h2 id="dialog-title"></h2><button type="button" id="close-editor" class="quiet">Đóng</button></div>
+    <form id="dialog-form"></form>
+    <p class="feedback" id="dialog-feedback" role="status"></p>
+  </div>
+</dialog>
+</body>
+</html>`;
+
+export function serveDashboard(path) {
+  if (path === "/") return new Response(null, { status: 302, headers: { Location: "/admin" } });
+  const asset = path === "/admin" ? [html, "text/html;charset=UTF-8"] :
+    path === "/admin/app.js" ? [`(${startDashboard.toString()})();`, "text/javascript;charset=UTF-8"] :
+    path === "/admin/style.css" ? [dashboardStyles, "text/css;charset=UTF-8"] : null;
+  if (!asset) return null;
+  return new Response(asset[0], { headers: {
+    "Content-Type": asset[1], "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin", "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  } });
+}

@@ -1,0 +1,51 @@
+name: Triển khai Meet API lên Cloudflare
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: Tên miền chính của Meet API, ví dụ meet-api.va.edu.vn
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meet-api-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      DEPLOY_DOMAIN: ${{ inputs.domain }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      MEET_ADMIN_TOKEN: ${{ secrets.MEET_ADMIN_TOKEN }}
+      MEET_SITE_CONFIG_KEY: ${{ secrets.MEET_SITE_CONFIG_KEY }}
+      MEET_AUTH_PEPPER: ${{ secrets.MEET_AUTH_PEPPER }}
+      MEET_FIRST_ADMIN_USERNAME: ${{ vars.MEET_FIRST_ADMIN_USERNAME }}
+      MEET_FIRST_ADMIN_PASSWORD: ${{ secrets.MEET_FIRST_ADMIN_PASSWORD }}
+      MEET_WORKER_NAME: ${{ vars.MEET_WORKER_NAME }}
+      MEET_D1_NAME: ${{ vars.MEET_D1_NAME }}
+      MEET_BACKUP_BUCKET: ${{ vars.MEET_BACKUP_BUCKET }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - name: Chuẩn bị Worker, D1 và R2
+        run: node scripts/cloudflare-deploy.mjs
+      - name: Nâng cấp D1 và phát hành Worker
+        run: |
+          npx --yes wrangler@4.173.1 d1 migrations apply DB --remote --config wrangler.generated.json
+          npx --yes wrangler@4.173.1 deploy --config wrangler.generated.json --secrets-file "$RUNNER_TEMP/meet-worker-secrets.json"
+      - name: Kiểm tra tên miền và tạo quản trị viên
+        run: node scripts/cloudflare-bootstrap.mjs
+      - name: Dọn tệp khóa tạm
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/meet-worker-secrets.json"

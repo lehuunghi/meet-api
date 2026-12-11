@@ -1,6 +1,8 @@
 .wrangler/
 .dev.vars
 wrangler.toml
+wrangler.generated.json
+__pycache__/
 node_modules/
 dist/
 *.sql.backup

@@ -19,12 +19,32 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $ID = ubuntu && $VERSION_ID = 24.04 && $(uname -m) = x86_64 ]] || die 'Cần Ubuntu 24.04 x86_64.'
 exec 9>/run/lock/meet-site-install
 flock -n 9 || die 'Một lượt cài khác đang chạy.'
+install_backup() {
+  cat >"$app/backup.py" <<'PY'
+@BACKUP_PY@
+PY
+  chmod 0750 "$app/backup.py"
+  bash <<'BACKUP_UNITS'
+@BACKUP_UNITS@
+BACKUP_UNITS
+  printf 'Lưu khóa khôi phục VPS riêng: %s\n' "$base/backup-identity.age"
+}
+
+if [[ ${1:-} = --enable-backup ]]; then
+  [[ -f $base/installed ]] || die 'Cần cài website Meet trước.'
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends age
+  install_backup
+  exit 0
+fi
+[[ $# = 0 ]] || die 'Tùy chọn hỗ trợ: --enable-backup.'
 [[ ! -e $base/installed ]] || die 'Website đã được cài. Dùng bản nâng cấp đã kiểm thử để đổi phiên bản.'
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl nginx mariadb-server redis-server certbot openssl python3
+apt-get install -y --no-install-recommends ca-certificates curl nginx mariadb-server redis-server certbot openssl python3 age
 curl --proto '=https' --proto-redir '=https' --max-time 600 -fsSL "$releases/meet-school-linux-amd64.tar.gz" -o "$tmp/bundle.tar.gz"
 curl --proto '=https' --proto-redir '=https' --max-time 30 -fsSL "$releases/meet-school-linux-amd64.tar.gz.sig" -o "$tmp/bundle.sig"
 printf '%s' "$public_key" | openssl base64 -d -A >"$tmp/release.pub"
@@ -274,6 +294,7 @@ systemctl daemon-reload
 systemctl enable --now meet-site-redis meet-site meet-site-sync.timer
 for _ in {1..35}; do
   if curl --max-time 5 --fail --silent "http://127.0.0.1:18080/api/health" > /dev/null; then
+    install_backup
     touch "$base/installed"
     printf '\nWebsite: https://%s\nKhởi tạo quản trị: https://%s/setup\nMã khởi tạo: %s\n' "$domain" "$domain" "$(<"$data/config/setup-token")"
     exit 0
