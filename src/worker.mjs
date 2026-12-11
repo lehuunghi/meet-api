@@ -2,9 +2,10 @@ import { credentialPattern, equal, hash, installationSecret, normalizeDomain, ra
 import { bearer, error, json, jsonBody, limitedBody } from "./http.mjs";
 import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
-import { adminBackups, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
+import { adminBackups, deleteSite, deletingSite, restoreStoredConfig, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
 import { serveDashboard } from "./dashboard.mjs";
-import { defaultBackup, publicRecording, readBackup, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
+import { assignedRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
+import { defaultBackup, defaultRecording, publicRecording, readBackup, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
 
 const challengePath = "/.well-known/meet-api-enrollment";
 const sessionPath = /^\/v1\/sfu\/apps\/([a-zA-Z0-9_-]{1,128})\/sessions\/([a-zA-Z0-9_-]{1,128})(?:\/(tracks\/(?:new|close|update)|renegotiate))?$/;
@@ -28,6 +29,9 @@ async function saveSetupCode(env, site, config, key) {
 async function admin(request, env, path) {
   const person = await adminIdentity(request, env);
   if (!person) return error(403, "Cần đăng nhập quản trị.");
+  if (path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/")) {
+    return manageRecorders(request, env, path, person);
+  }
   if (path === "/v1/admin/release") {
     if (request.method === "GET") return json({ release: await latestRelease(env) ?? null });
     if (request.method !== "PUT" || person.role !== "admin") return error(403, "Chỉ quản trị viên có thể công bố bản phát hành.");
@@ -59,6 +63,39 @@ async function admin(request, env, path) {
   const domain = normalizeDomain(path.split("/")[4] ?? "");
   if (!domain) return error(400, "Invalid domain");
   const site = await getSite(env, "domain", domain);
+  if (path === "/v1/admin/sites/" + domain && request.method === "DELETE") {
+    if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể xóa website.");
+    if (!site) return error(404, "Không tìm thấy website.");
+    return deleteSite(request, env, site);
+  }
+  if (site && request.method !== "GET" && await deletingSite(env, site)) {
+    return error(409, "Website đang được xóa.");
+  }
+  if (path === "/v1/admin/sites/" + domain + "/rename" && request.method === "POST") {
+    if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể đổi tên miền.");
+    if (!site) return error(404, "Không tìm thấy website.");
+    const body = await jsonBody(request, 1024);
+    const next = normalizeDomain(body.domain);
+    if (!next || next === domain) return error(400, "Nhập tên miền mới hợp lệ.");
+    if (site.credential_hash) return error(409, "Sao lưu và thu hồi kết nối VPS cũ trước khi đổi tên miền.");
+    const key = await installationSecret(env, "SITE_CONFIG_KEY");
+    const config = await unseal(site.sealed_config, site.id, key);
+    delete config.setup;
+    if (config.recording?.mode === "cloudflare" && !(await assignedRecorders(env, site)).length) {
+      return error(409, "Cấp máy ghi từ mục Cài đặt hoặc tắt ghi hình trước khi đổi tên miền.");
+    }
+    try {
+      const updated = await env.DB.prepare(`UPDATE sites SET domain = ?, sealed_config = ?, revision = revision + 1,
+        installed_version = NULL, last_seen_at = NULL, requested_version = NULL, update_error = NULL
+        WHERE id = ? AND revision = ? AND credential_hash IS NULL`)
+        .bind(next, await seal(config, site.id, key), site.id, site.revision).run();
+      if (!updated.meta.changes) return error(409, "Kết nối website vừa thay đổi. Hãy mở lại chi tiết.");
+    } catch (cause) {
+      if (String(cause).includes("UNIQUE constraint")) return error(409, "Tên miền mới đã được sử dụng.");
+      throw cause;
+    }
+    return json({ id: site.id, domain: next });
+  }
   if (path === "/v1/admin/sites/" + domain + "/setup-code" && request.method === "POST") {
     if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể cấp mã website.");
     if (!site) return error(404, "Không tìm thấy website.");
@@ -84,6 +121,10 @@ async function admin(request, env, path) {
   if (path === backupPrefix || path.startsWith(backupPrefix + "/")) {
     if (!site) return error(404, "Không tìm thấy website.");
     const tail = path === backupPrefix ? [] : path.slice(backupPrefix.length + 1).split("/");
+    if (request.method === "POST" && tail.length === 3 && tail[0] === "config" && tail[2] === "restore") {
+      if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể phục hồi cấu hình.");
+      return restoreStoredConfig(request, env, site, tail[1]);
+    }
     return adminBackups(request, env, site, tail);
   }
   const reset = path === "/v1/admin/sites/" + domain + "/reset";
@@ -115,11 +156,16 @@ async function admin(request, env, path) {
     }
     try {
       const config = await unseal(restored.sealed_config, restored.id, await installationSecret(env, "SITE_CONFIG_KEY"));
+      if (config.recording?.storage && config.recording.storage.bucket === env.BACKUP_BUCKET_NAME) {
+        return error(409, "Kho R2 sao lưu được dành riêng.");
+      }
+      delete config.setup;
+      const sealed = await seal(config, restored.id, await installationSecret(env, "SITE_CONFIG_KEY"));
       const ids = JSON.stringify(siteSFUs(restored, config).map(entry => entry.appId));
       await env.DB.prepare(`INSERT INTO sites
         (id, domain, app_id, r2_namespace, sealed_config, credential_hash, enabled, revision, registered_on, expires_on, sfu_app_ids)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(restored.id, domain, restored.app_id, restored.r2_namespace,
-        restored.sealed_config, restored.credential_hash, restored.enabled, restored.revision,
+        sealed, restored.credential_hash, restored.enabled, restored.revision,
         restored.registered_on ?? null, restored.expires_on ?? null, ids).run();
     } catch (cause) {
       if (String(cause).includes("UNIQUE constraint")) return error(409, "Website resources already assigned");
@@ -132,13 +178,15 @@ async function admin(request, env, path) {
     if (!site) return error(404, "Website not found");
     const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
     const sfus = siteSFUs(site, config).map(({ appId, enabled, weight }) => ({ appId, enabled, weight }));
+    const assigned = await assignedRecorders(env, site);
     const origin = new URL(request.url).origin;
     return json({ id: site.id, domain, enabled: !!site.enabled, connected: !!site.credential_hash, revision: site.revision,
       appId: sfus[0]?.appId ?? null, sfus, registeredOn: site.registered_on, expiresOn: site.expires_on, expired: expired(site),
       connection: { origin, enrollment: origin + "/v1/enroll", config: origin + "/v1/config" },
       version: { installed: site.installed_version, lastSeen: site.last_seen_at, requested: site.requested_version,
         error: site.update_error, release: await latestRelease(env) ?? null },
-      recording: publicRecording(config.recording), backup: config.backup ?? defaultBackup });
+      recording: publicRecording(config.recording), recorderIds: assigned.map(node => node.id),
+      backup: config.backup ?? defaultBackup, storage: { backupBucket: env.BACKUP_BUCKET_NAME ?? null } });
   }
   if (!["PUT", "POST"].includes(request.method)) return error(405, "Method not allowed");
   if (request.method === "POST" && site) return error(409, "Tên miền đã được đăng ký.");
@@ -150,7 +198,14 @@ async function admin(request, env, path) {
   const saved = site && await unseal(site.sealed_config, site.id, configKey);
   const sfus = readSFUs(input, saved ? siteSFUs(site, saved) : [], site);
   if (sfus === false) return error(409, "Tạm dừng Live và xác nhận thay SFU chính trước khi thay hoặc xóa cấu hình.");
-  const recording = saved && input.recording === undefined ? saved.recording : readRecording(input, saved?.recording);
+  const previousNodes = site ? await assignedRecorders(env, site) : [];
+  const assignments = await recorderIds(input.recorderIds, previousNodes, env);
+  if (!assignments) return error(400, "Chỉ chọn tối đa 8 máy ghi có trong mục Cài đặt.");
+  if (site?.enabled && previousNodes.some(node => !assignments.includes(node.id))) {
+    return error(409, "Tạm dừng Live và kết thúc lượt ghi trước khi gỡ máy ghi.");
+  }
+  const recording = input.recording === undefined ? (saved?.recording ?? defaultRecording) :
+    readRecording(input, saved?.recording, assignments.length > 0);
   const backup = input.backup === undefined ? (saved?.backup ?? defaultBackup) : readBackup(input.backup);
   const registeredOn = input.registeredOn ?? (site ? site.registered_on : localDate());
   const expiresOn = input.expiresOn === undefined ? (site?.expires_on ?? null) : (input.expiresOn === "" ? null : input.expiresOn);
@@ -160,7 +215,10 @@ async function admin(request, env, path) {
   }
   if (!sfus || !recording || !backup ||
       (input.enabled !== undefined && typeof input.enabled !== "boolean")) return error(400, "Invalid site configuration");
-  const savedRecorders = saved?.recording.recorders ?? (saved?.recording.recorder ? [saved.recording.recorder] : []);
+  if (recording.mode === "cloudflare" && !assignments.length && !recording.recorders?.length && !recording.recorder) {
+    return error(400, "Chọn ít nhất một máy ghi cho chế độ Cloudflare.");
+  }
+  const savedRecorders = saved?.recording?.recorders ?? (saved?.recording?.recorder ? [saved.recording.recorder] : []);
   const nextRecorders = recording.recorders ?? (recording.recorder ? [recording.recorder] : []);
   if (site?.enabled && savedRecorders.some(node => !nextRecorders.some(entry => entry.origin === node.origin))) {
     return error(409, "Tạm dừng Live trước khi gỡ hoặc thay máy ghi Cloudflare.");
@@ -177,13 +235,15 @@ async function admin(request, env, path) {
   const enabled = input.enabled === undefined ? (site?.enabled ?? 1) : Number(input.enabled);
   try {
     if (site) {
-      const changed = await env.DB.prepare(`UPDATE sites SET app_id = ?, sfu_app_ids = ?, sealed_config = ?, r2_namespace = ?, enabled = ?,
+      const update = env.DB.prepare(`UPDATE sites SET app_id = ?, sfu_app_ids = ?, sealed_config = ?, r2_namespace = ?, enabled = ?,
         registered_on = ?, expires_on = ?, revision = revision + 1 WHERE id = ? AND revision = ?`)
-        .bind(appId, appIds, sealed, bucket, enabled, registeredOn, expiresOn, id, site.revision).run();
+        .bind(appId, appIds, sealed, bucket, enabled, registeredOn, expiresOn, id, site.revision);
+      const [changed] = await env.DB.batch([update, ...replaceRecorderAssignments(env, id, assignments, sealed)]);
       if (!changed.meta.changes) return error(409, "Website configuration changed; retry with current settings");
     } else {
-      await env.DB.prepare(`INSERT INTO sites (id, domain, app_id, sfu_app_ids, r2_namespace, sealed_config, enabled, registered_on, expires_on)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, domain, appId, appIds, bucket, sealed, enabled, registeredOn, expiresOn).run();
+      const insert = env.DB.prepare(`INSERT INTO sites (id, domain, app_id, sfu_app_ids, r2_namespace, sealed_config, enabled, registered_on, expires_on)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, domain, appId, appIds, bucket, sealed, enabled, registeredOn, expiresOn);
+      await env.DB.batch([insert, ...replaceRecorderAssignments(env, id, assignments, sealed)]);
     }
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint")) return error(409, "Domain, SFU application or R2 bucket already assigned");
@@ -264,7 +324,8 @@ export async function handle(request, env, outbound = fetch) {
       await env.DB.prepare("SELECT id, sfu_app_ids FROM sites LIMIT 1").first();
       return json({ status: "ok" });
     }
-    if (path === "/v1/admin/release" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/")) return await admin(request, env, path);
+    if (path === "/v1/admin/release" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/") ||
+        path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/")) return await admin(request, env, path);
     if (path === "/v1/admin/setup" || path.startsWith("/v1/admin/session/") ||
         path === "/v1/admin/accounts" || path.startsWith("/v1/admin/accounts/")) {
       return await accounts(request, env, path);
@@ -311,7 +372,8 @@ export async function handle(request, env, outbound = fetch) {
     const live = !!site.enabled && !expired(site);
     return json({ id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
       liveEnabled: live && sfus.some(entry => entry.enabled), revision: site.revision,
-      appId: site.app_id, sfus, expiresOn: site.expires_on, recording: config.recording,
+      appId: site.app_id, sfus, expiresOn: site.expires_on,
+      recording: await resolveRecording(env, site, config.recording, await assignedRecorders(env, site)),
       backup: config.backup ?? defaultBackup, backupRequestedAt: site.backup_requested_at,
       update: latest?.version === site.requested_version ? latest : null });
   } catch (cause) {

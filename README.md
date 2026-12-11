@@ -115,13 +115,18 @@ Nhập tên miền ở bước cuối. Cần trỏ DNS về VPS và cho phép HT
 
 Trong **Website → Sao lưu**, chọn **Sao lưu cấu hình** để ghi ngay vào R2, hoặc **Yêu cầu sao lưu VPS** để gửi yêu cầu cho máy khách. Worker tạo bản sao cấu hình hằng ngày theo tên miền. Với Meet API Client, bật hoặc tắt sao lưu tự động và đặt chu kỳ theo giờ trong **Chi tiết → Sao lưu R2**. VPS kiểm tra chính sách và yêu cầu mới mỗi 5 phút.
 
-Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB, cấu hình ứng dụng, dịch vụ và gói web đang chạy, được mã hóa bằng `age` trước khi tải lên. Bản ghi video tiếp tục nằm trong kho R2 video riêng của website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
+Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB và cấu hình ứng dụng, được mã hóa bằng `age` trước khi tải lên. Chọn kho R2 video riêng trong chi tiết website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
 
 - **Từng website.** Dùng mục **Sao lưu** và **Khôi phục cấu hình** tại `/admin`, hoặc API `GET /v1/admin/sites/<domain>/backup` và `POST /v1/admin/sites/<domain>/restore` nếu đã đặt Bearer admin. Worker mới cần cùng `MEET_SETUP_KEY` hoặc cùng `SITE_CONFIG_KEY` theo phương thức cài ban đầu và D1 đã áp dụng migration. Restore yêu cầu tên miền và các tài nguyên chưa có trong D1 đích. ID và thông tin kết nối của VPS được giữ qua lần chuyển.
 - **Toàn bộ trung tâm.** Xuất bằng `npx wrangler d1 export meet-api --remote --output meet-api.sql.backup`. Giữ cùng phiên bản mã và thông tin D1, R2, SFU, Worker Secrets. Khi tạo database đích hoàn toàn trống, nạp bằng `npx wrangler d1 execute meet-api --remote --file meet-api.sql.backup`. Xuất toàn DB chứa cả bảng migration, nên nhập vào D1 trống trước khi chạy migration mới.
 - **Cùng tài khoản Cloudflare.** Có thể dùng lại D1, R2 và SFU. Thử Worker mới trước khi chuyển tên miền API.
 - **Khác tài khoản Cloudflare.** Sao chép object R2 nếu thay bucket, chuẩn bị ứng dụng SFU và khóa mới. Sau khi kết thúc các buổi Live và ghi hình, đặt `enabled: false`, cập nhật với `replaceApp: true` và giữ `enabled: false` cho lần thay App ID. Sau khi VPS nhận cấu hình, bật lại Live. Giữ cùng tên miền Meet API để VPS tự tiếp tục đồng bộ.
-- **Di chuyển VPS.** Tải bản `.tar.gz.age` của tên miền và giải mã bằng `age -d -i /path/backup-identity.age -o website.tar.gz website.tar.gz.age`. Dùng thư mục tạm riêng để đọc gói. Khi thay VPS, hướng DNS về máy mới, thu hồi kết nối cũ rồi chạy bộ cài trên VPS mới. Dừng `meet-site`, nhập `database/meet_site.sql` vào MariaDB của **VPS đích**, chép dữ liệu cấu hình ứng dụng từ `var/lib/meet-site/config` với quyền sở hữu `meet-site` và khởi động dịch vụ. Giữ cấu hình dịch vụ và thông tin kết nối do bộ cài tạo trên VPS mới. Dùng cùng phiên bản ứng dụng khi phục hồi. Việc nhập SQL thay thế dữ liệu của database `meet_site` tại máy đích.
+- **Di chuyển VPS.** Hướng DNS về máy mới, thu hồi kết nối cũ rồi chạy bộ cài trên VPS mới. Dùng bản `.tar.gz.age` đã tải xuống và khóa giải mã với công cụ phục hồi của Meet API Client. [Hướng dẫn phục hồi VPS](https://github.com/lehuunghi/meet-api-client#phục-hồi-và-đổi-tên-miền).
+- **Đổi tên miền.** Sao lưu và thu hồi kết nối VPS trước, sau đó vào **Chi tiết → Kết nối website → Đổi tên miền**. Website giữ ID, bản sao và cấu hình. Máy ghi cấp từ Cài đặt tự nhận khóa theo tên miền mới. Trỏ DNS, cài website theo tên miền mới và phục hồi dữ liệu VPS.
+
+## Máy ghi riêng
+
+Vào **Cài đặt → Máy ghi** để thêm địa chỉ HTTPS và khóa `RECORDER_SECRET` của từng máy ghi hỗ trợ giao thức Meet Cloud Recorder. Vào **Website → Chi tiết → Máy ghi và R2 video**, chọn **Máy ghi đã cấp (Cloudflare)**, đánh dấu các máy cần dùng và điền kho video. VPS nhận khóa riêng theo từng website. Tạm dừng Live trước khi gỡ máy đang được sử dụng.
 
 ## Mở rộng website
 

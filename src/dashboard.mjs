@@ -18,6 +18,7 @@ const html = `<!doctype html>
     <nav id="nav" hidden aria-label="Quản trị">
       <button id="websites-tab" class="tab" type="button" aria-current="page">Website</button>
       <button id="accounts-tab" class="tab" type="button" hidden>Tài khoản</button>
+      <button id="settings-tab" class="tab" type="button">Cài đặt</button>
     </nav>
     <div class="header-actions" id="header-actions" hidden>
       <button type="button" id="password-button" class="quiet">Đổi mật khẩu</button>
@@ -73,6 +74,16 @@ const html = `<!doctype html>
     <div class="panel table-wrap"><table>
       <thead><tr><th scope="col">Tên đăng nhập</th><th scope="col">Vai trò</th><th scope="col">Trạng thái</th><th scope="col">Đăng nhập gần nhất</th><th scope="col">Thao tác</th></tr></thead>
       <tbody id="account-list"></tbody>
+    </table></div>
+  </section>
+  <section id="settings" hidden>
+    <div class="section-head">
+      <div><h1>Cài đặt</h1><p>Khai báo máy ghi một lần rồi cấp cho website trong mục Chi tiết.</p></div>
+      <button type="button" class="primary" id="new-recorder" hidden>Thêm máy ghi</button>
+    </div>
+    <div class="panel table-wrap"><table>
+      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Thao tác</th></tr></thead>
+      <tbody id="recorder-list"></tbody>
     </table></div>
   </section>
   <p class="feedback main-feedback" id="main-feedback" role="status"></p>

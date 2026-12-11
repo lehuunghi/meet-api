@@ -4,6 +4,7 @@ const modes = new Set(["none", "browser", "cluster", "cloudflare"]);
 const secretValue = value => typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\s\u0000-\u001f]/.test(value);
 export const versionPattern = /^[0-9a-f]{40}$/;
 export const defaultBackup = { automatic: true, intervalHours: 24 };
+export const defaultRecording = { mode: "none", retentionDays: 30, storage: null, recorder: null, recorders: [] };
 
 export function readBackup(input = defaultBackup) {
   if (typeof input?.automatic !== "boolean" || !Number.isInteger(input.intervalHours) ||
@@ -45,7 +46,7 @@ export function readSFUs(input, previous, site) {
   return result;
 }
 
-export function readRecording(input, previous) {
+export function readRecording(input, previous, managedRecorders = false) {
   const recording = input.recording ?? { mode: "none" };
   if (!modes.has(recording.mode)) return null;
   const retentionDays = recording.retentionDays ?? 30;
@@ -62,7 +63,7 @@ export function readRecording(input, previous) {
   }
   if (recording.mode !== "none" && !storage) return null;
   const recorders = [];
-  if (recording.mode === "cloudflare") {
+  if (recording.mode === "cloudflare" && !managedRecorders) {
     const previousNodes = previous?.recorders ?? (previous?.recorder ? [previous.recorder] : []);
     const nodes = recording.recorders ?? (recording.recorder ? [recording.recorder] : []);
     if (!Array.isArray(nodes) || !nodes.length || nodes.length > 8) return null;
@@ -78,7 +79,7 @@ export function readRecording(input, previous) {
   return { mode: recording.mode, retentionDays, storage, recorder: recorders[0] ?? null, recorders };
 }
 
-export function publicRecording(recording) {
+export function publicRecording(recording = defaultRecording) {
   const { mode, retentionDays, storage, recorder } = recording;
   const recorders = recording.recorders ?? (recorder ? [recorder] : []);
   return {

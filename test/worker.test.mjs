@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -14,7 +15,7 @@ const providerSecret = "private-sfu-secret";
 
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql"]) {
+  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql"]) {
     sqlite.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
   }
   const DB = { prepare(sql) {
@@ -364,10 +365,13 @@ function testR2() {
   }
   return {
     put,
+    async delete(keys) {
+      for (const key of [].concat(keys)) objects.delete(key);
+    },
     async head(key) { return objects.get(key) ?? null; },
     async get(key) {
       const object = objects.get(key);
-      return object ? { ...object, body: object.buffer } : null;
+      return object ? { ...object, body: object.buffer, async json() { return JSON.parse(object.buffer); } } : null;
     },
     async list({ prefix }) {
       return { objects: Array.from(objects.values()).filter(object => object.key.startsWith(prefix)), truncated: false };
@@ -410,4 +414,75 @@ test("R2 keeps separate configuration and VPS archives for each domain", async t
   assert.deepEqual(backups.map(item => item.kind), ["config", "vps"]);
   const vps = await worker.call(configPath + "/vps/" + backups[1].name, "GET", adminToken);
   assert.deepEqual(new Uint8Array(await vps.arrayBuffer()), new Uint8Array([1, 2, 3]));
+});
+
+test("recorder credentials follow a renamed site and R2 config stays accessible by stable ID", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  worker.env.BACKUPS = testR2();
+  worker.env.BACKUP_BUCKET_NAME = "meet-api-backups";
+  const registry = "/v1/admin/recorders";
+  const create = (name, origin, secret) => worker.call(registry, "POST", adminToken, { name, origin, secret });
+  const origin = "https://recorder.example.org";
+  const secret = "7".repeat(64);
+  const first = await (await create("Máy chính", origin, secret)).json();
+  const second = await (await create("Máy phụ", "https://recorder2.example.org", "8".repeat(64))).json();
+  assert.equal((await create("Trùng", origin, secret)).status, 409);
+  assert.ok(!(await (await worker.call(registry, "GET", adminToken)).text()).includes(secret));
+  const a = "school1.edu.vn";
+  const b = "school2.edu.vn";
+  const prefix = "/v1/admin/sites/";
+  const storage = { account: "0".repeat(32), bucket: "school-video", access: "r2-access", secret: "r2-secret" };
+  const data = { recorderIds: [second.id, first.id], recording: { mode: "cloudflare", storage } };
+  assert.equal((await worker.admin(a, {
+    ...data, recording: { ...data.recording, storage: { ...storage, bucket: worker.env.BACKUP_BUCKET_NAME } },
+  })).status, 409);
+  const { id } = await (await worker.admin(a, data)).json();
+  assert.equal((await worker.call(registry + "/" + first.id, "DELETE", adminToken)).status, 409);
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(a, token)).status, 200);
+  const digest = domain => createHmac("sha256", secret).update(`site\n${id}\nhttps://${domain}`).digest("hex");
+  const config = async credential => (await worker.call("/v1/config", "GET", credential, undefined, id)).json();
+  const old = await config(token);
+  assert.equal(old.recording.recorders[0].origin, second.origin);
+  assert.equal(old.recording.recorders[1].token, digest(a));
+  const snapshot = await worker.call(prefix + a + "/backups", "POST", adminToken, { kind: "config" });
+  const { name } = await snapshot.json();
+  assert.equal((await worker.call(prefix + a + "/rename", "POST", adminToken, { domain: b })).status, 409);
+  assert.equal((await worker.call(prefix + a + "/reset", "POST", adminToken)).status, 200);
+  const changed = await worker.call(prefix + a + "/rename", "POST", adminToken, { domain: b });
+  assert.deepEqual(await changed.json(), { id, domain: b });
+  assert.equal((await worker.call(prefix + a, "GET", adminToken)).status, 404);
+  const backup = prefix + b + "/backups/config/" + name;
+  assert.equal((await worker.call(backup, "GET", adminToken)).status, 200);
+  assert.equal((await worker.call(backup + "/restore", "POST", adminToken, { confirmDomain: a })).status, 400);
+  assert.equal((await worker.call(backup + "/restore", "POST", adminToken, { confirmDomain: b })).status, 200);
+  assert.equal((await worker.call("/v1/config", "GET", token, undefined, id)).status, 401);
+  worker.setProof(await hash(other));
+  assert.equal((await worker.enroll(b, other)).status, 200);
+  assert.equal((await config(other)).recording.recorders[1].token, digest(b));
+});
+
+test("deletion purges only backups and rows of the confirmed, disconnected website", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  worker.env.BACKUPS = testR2();
+  const prefix = "/v1/admin/sites/";
+  const first = "school1.edu.vn";
+  const second = "school2.edu.vn";
+  await worker.admin(first, {});
+  await worker.admin(second, {});
+  const snapshot = async domain => worker.call(prefix + domain + "/backups", "POST", adminToken, { kind: "config" });
+  const remove = (domain, confirmDomain) => worker.call(prefix + domain, "DELETE", adminToken, { confirmDomain });
+  assert.equal((await snapshot(first)).status, 201);
+  assert.equal((await snapshot(second)).status, 201);
+  assert.equal((await remove(first, second)).status, 400);
+  assert.equal((await remove(first, first)).status, 409);
+  await worker.admin(first, { enabled: false });
+  assert.equal((await remove(first, first)).status, 200);
+  assert.equal((await remove(first, first)).status, 404);
+  const remaining = await worker.env.BACKUPS.list({ prefix: "sites/" });
+  assert.equal(remaining.objects.length, 1);
+  const sites = await (await worker.call("/v1/admin/sites", "GET", adminToken)).json();
+  assert.deepEqual(sites.sites.map(site => site.domain), [second]);
 });

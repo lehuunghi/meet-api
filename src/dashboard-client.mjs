@@ -202,7 +202,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
   }
 
   async function editSite(domain, isNew = false) {
-    const site = await api(sitePath(domain));
+    const [site, { nodes: recorderNodes }] = await Promise.all([api(sitePath(domain)), api("/v1/admin/recorders")]);
     const recording = site.recording;
     const sfu = element("details");
     const sfus = repeatFields(site.sfus, item => grid(
@@ -216,12 +216,24 @@ export const dashboardScript = String.raw`(function startDashboard() {
     const recorders = repeatFields(recording.recorders, node => grid(
       field("Địa chỉ máy ghi Cloudflare", "origin", { type: "url", value: node.origin || "" }),
       field("Token máy ghi", "token", { type: "password", autocomplete: "off" })), "Thêm máy ghi", 8);
-    const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Máy ghi riêng"], ["cloudflare", "Cloudflare"]];
+    const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Cụm máy ghi cục bộ"], ["cloudflare", "Máy ghi đã cấp (Cloudflare)"]];
     const mode = choice("Chế độ ghi", "mode", modes, recording.mode);
     const recorderPanel = element("div", undefined, "resource-list");
+    const available = element("fieldset", undefined, "resource-list");
+    available.append(element("legend", "Máy ghi được cấp"));
+    const orderedNodes = [...site.recorderIds.map(id => recorderNodes.find(node => node.id === id)).filter(Boolean),
+      ...recorderNodes.filter(node => !site.recorderIds.includes(node.id))];
+    for (const node of orderedNodes) {
+      available.append(field(node.name + " · " + node.origin, "recorderId", {
+        type: "checkbox", value: node.id, checked: site.recorderIds.includes(node.id),
+      }));
+    }
+    if (!recorderNodes.length) available.append(element("p", "Thêm máy ghi trong mục Cài đặt.", "hint"));
+    const legacy = element("details");
+    legacy.append(element("summary", "Kết nối máy ghi bằng mã riêng"), recorders.list, controls(recorders.button));
     const synchronize = () => { recorderPanel.hidden = mode.querySelector("select").value !== "cloudflare"; };
     mode.addEventListener("change", synchronize);
-    recorderPanel.append(recorders.list, controls(recorders.button));
+    recorderPanel.append(available, legacy);
     synchronize();
     advanced.append(element("summary", "Máy ghi và R2 video"),
       grid(mode,
@@ -256,8 +268,10 @@ export const dashboardScript = String.raw`(function startDashboard() {
     if (state.user?.role === "admin" && site.enabled && !site.expired) {
       connection.append(controls(action("Tạo mã website", issueCode, "primary")), setupCode);
     }
+    if (state.user?.role === "admin") connection.append(controls(action("Đổi tên miền", () => renameSite(site))));
     const backup = element("details");
     backup.append(element("summary", "Sao lưu R2"),
+      element("p", "Kho R2 sao lưu: " + (site.storage.backupBucket || "Chưa khai báo tên kho"), "hint"),
       element("p", "Meet API sao lưu cấu hình mỗi ngày và lưu bản sao theo tên miền. Có thể yêu cầu tạo bản sao VPS trong mục Sao lưu.", "hint"),
       grid(field("Tự động sao lưu dữ liệu VPS", "backupAutomatic", { type: "checkbox", checked: site.backup.automatic }),
         field("Chu kỳ sao lưu VPS (giờ)", "backupIntervalHours", {
@@ -295,10 +309,14 @@ export const dashboardScript = String.raw`(function startDashboard() {
         await showSites();
       })));
     }
+    if (state.user?.role === "admin" && !site.connected && !site.enabled) {
+      nodes.push(controls(action("Xóa website", () => deleteSite(site))));
+    }
     openEditor(domain, nodes, { label: "Lưu website", async run(data) {
       const payload = {
         ...datesPayload(data), revision: site.revision, enabled: data.has("siteEnabled"), replaceApp: data.has("replaceApp"),
         backup: { automatic: data.has("backupAutomatic"), intervalHours: Number(data.get("backupIntervalHours")) },
+        recorderIds: data.get("mode") === "cloudflare" ? data.getAll("recorderId") : site.recorderIds,
         sfus: sfus.values().filter(item => item.appId).map(item => ({ ...item, weight: Number(item.weight) })),
         recording: { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30,
           recorders: recorders.values().filter(item => item.origin) },
@@ -314,6 +332,33 @@ export const dashboardScript = String.raw`(function startDashboard() {
       await issueCode();
       say("dialog-feedback", "Đã tạo website và cấp mã khởi tạo.", true);
     }
+  }
+
+  function renameSite(site) {
+    openEditor("Đổi tên miền " + site.domain, [
+      field("Tên miền mới", "domain", { required: true, autocomplete: "off" }),
+      element("p", "Sao lưu, kết thúc các buổi Live và thu hồi kết nối VPS cũ trước khi đổi. Sau đó trỏ tên miền mới, cài VPS đích và phục hồi dữ liệu.", "hint"),
+      controls(action("Quay lại", () => editSite(site.domain))),
+    ], { label: "Đổi tên miền", async run(data) {
+      const next = String(data.get("domain")).trim().toLowerCase();
+      const result = await api(sitePath(site.domain) + "/rename", "POST", { domain: next });
+      await showSites();
+      await editSite(result.domain);
+      say("dialog-feedback", "Đã đổi tên miền. Dùng tên miền mới để kết nối VPS.", true);
+    } });
+  }
+
+  function deleteSite(site) {
+    openEditor("Xóa website " + site.domain, [
+      element("p", "Xóa vĩnh viễn website khỏi Meet API và toàn bộ bản sao R2 của website này.", "hint"),
+      field("Nhập lại tên miền để xác nhận", "confirmDomain", { required: true, autocomplete: "off" }),
+      controls(action("Quay lại", () => editSite(site.domain))),
+    ], { label: "Xóa website và bản sao", async run(data) {
+      await api(sitePath(site.domain), "DELETE", { confirmDomain: String(data.get("confirmDomain")).trim().toLowerCase() });
+      closeEditor();
+      await showSites();
+      say("main-feedback", "Đã xóa " + site.domain + " và các bản sao R2.", true);
+    } });
   }
 
   async function backups(domain) {
@@ -333,6 +378,13 @@ export const dashboardScript = String.raw`(function startDashboard() {
         const link = element("a", "Tải xuống", "button");
         link.href = path + "/" + backup.kind + "/" + encodeURIComponent(backup.name);
         li.append(text, link);
+        if (backup.kind === "config" && state.user?.role === "admin") {
+          li.append(action("Phục hồi", async () => {
+            if (!window.confirm("Phục hồi cấu hình Meet từ bản sao này cho " + domain + "?")) return;
+            await api(link.getAttribute("href") + "/restore", "POST", { confirmDomain: domain });
+            say("dialog-feedback", "Đã phục hồi cấu hình từ R2.", true);
+          }));
+        }
         items.append(li);
       }
       if (!items.children.length) items.append(element("li", "Chưa có bản sao trong R2.", "muted"));
@@ -345,8 +397,46 @@ export const dashboardScript = String.raw`(function startDashboard() {
     }, "primary"), action("Yêu cầu sao lưu VPS", async () => {
       await api(path, "POST", { kind: "vps" });
       say("dialog-feedback", "Đã gửi yêu cầu. VPS sẽ xử lý ở lần đồng bộ sao lưu tiếp theo.", true);
-    })), items, controls(more)]);
+    })), items, element("p", "Bản dữ liệu VPS được mã hóa. Tải bản sao và dùng lệnh phục hồi với khóa giải mã của VPS.", "hint"), controls(more)]);
     await refresh();
+  }
+
+  async function showRecorders() {
+    const { nodes } = await api("/v1/admin/recorders");
+    const list = byId("recorder-list");
+    list.replaceChildren();
+    if (!nodes.length) {
+      const row = element("tr");
+      const empty = cell("Máy ghi", "Chưa có máy ghi.");
+      empty.colSpan = 3;
+      row.append(empty);
+      list.append(row);
+    }
+    for (const node of nodes) {
+      const row = element("tr");
+      const operations = controls();
+      if (state.user.role === "admin") operations.append(action("Xóa", async () => {
+        if (!window.confirm("Xóa máy ghi " + node.name + " khỏi danh sách?")) return;
+        await api("/v1/admin/recorders/" + node.id, "DELETE");
+        await showRecorders();
+      }));
+      row.append(cell("Máy ghi", node.name), cell("Địa chỉ HTTPS", node.origin), cell("Thao tác", operations));
+      list.append(row);
+    }
+  }
+
+  function recorderEditor() {
+    openEditor("Thêm máy ghi", [
+      field("Tên máy ghi", "name", { required: true, maxLength: 100 }),
+      field("Địa chỉ HTTPS", "origin", { type: "url", required: true }),
+      field("RECORDER_SECRET", "secret", { type: "password", required: true, pattern: "[a-f0-9]{64}", autocomplete: "off" }),
+      element("p", "Meet API tự cấp khóa riêng cho từng website được phân công.", "hint"),
+    ], { label: "Lưu máy ghi", async run(data) {
+      await api("/v1/admin/recorders", "POST", Object.fromEntries(data));
+      closeEditor();
+      await showRecorders();
+      say("main-feedback", "Đã thêm máy ghi.", true);
+    } });
   }
 
   function restore() {
@@ -416,12 +506,13 @@ export const dashboardScript = String.raw`(function startDashboard() {
 
   async function showTab(tab) {
     state.tab = tab;
-    for (const section of ["websites", "accounts"]) {
+    for (const section of ["websites", "accounts", "settings"]) {
       byId(section).hidden = section !== tab;
       byId(section + "-tab").setAttribute("aria-current", section === tab ? "page" : "false");
     }
     say("main-feedback");
     if (tab === "accounts") await showAccounts();
+    else if (tab === "settings") await showRecorders();
     else await showSites();
   }
 
@@ -433,6 +524,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     byId("nav").hidden = user.mustChange;
     byId("accounts-tab").hidden = user.role !== "admin";
     byId("publish-release").hidden = user.role !== "admin";
+    byId("new-recorder").hidden = user.role !== "admin";
     if (user.mustChange) password();
     else await showTab(state.tab);
   }
@@ -449,8 +541,10 @@ export const dashboardScript = String.raw`(function startDashboard() {
   bind("new-site", addSite);
   bind("publish-release", publishRelease);
   bind("new-account", () => accountEditor());
+  bind("new-recorder", recorderEditor);
   bind("websites-tab", () => showTab("websites"));
   bind("accounts-tab", () => showTab("accounts"));
+  bind("settings-tab", () => showTab("settings"));
   bind("more-sites", () => showSites(true));
   bind("restore-button", restore);
   byId("search-form").addEventListener("submit", async event => {
