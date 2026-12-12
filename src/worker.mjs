@@ -4,7 +4,8 @@ import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
 import { adminBackups, backupSchedule, backupStores, deleteSite, deletingSite, isBackupBucket, manageBackupSchedule, restoreStoredConfig, scheduledBackups, scheduledSiteBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
 import { serveDashboard } from "./dashboard.mjs";
-import { assignedRecorders, checkDueRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
+import { assignedRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
+import { manageNativeRecorders, nativeRecorderConfig, reportNativeRecorderStatus } from "./native-recorders.mjs";
 import { checkDueSFUs, manageSFUs, readSiteMetrics, sfuPool } from "./sfu-registry.mjs";
 import { defaultBackup, defaultRecording, publicRecording, readBackup, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
 
@@ -30,6 +31,9 @@ async function saveSetupCode(env, site, config, key) {
 async function admin(request, env, path, outbound) {
   const person = await adminIdentity(request, env);
   if (!person) return error(403, "Cần đăng nhập quản trị.");
+  if (path === "/v1/admin/native-recorders" || path.startsWith("/v1/admin/native-recorders/")) {
+    return manageNativeRecorders(request, env, path, person);
+  }
   if (path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/")) {
     return manageRecorders(request, env, path, person, outbound);
   }
@@ -199,6 +203,7 @@ async function admin(request, env, path, outbound) {
       version: { installed: site.installed_version, lastSeen: site.last_seen_at, requested: site.requested_version,
         error: site.update_error, release: await latestRelease(env) ?? null },
       recording: publicRecording(config.recording), recorderIds: assigned.map(node => node.id),
+      allocation: config.allocation ?? { sfuRoundRobin: true, recorderRoundRobin: false },
       backup: config.backup ?? defaultBackup, storage: { backupBucket: env.BACKUP_BUCKET_NAME ?? null,
         secondaryBackupBucket: env.BACKUPS_SECONDARY ? env.BACKUP_SECONDARY_BUCKET_NAME ?? "Kho thứ hai" : null } });
   }
@@ -220,6 +225,10 @@ async function admin(request, env, path, outbound) {
   }
   const recording = input.recording === undefined ? (saved?.recording ?? defaultRecording) :
     readRecording(input, saved?.recording, assignments.length > 0);
+  const allocation = input.allocation ?? saved?.allocation ?? { sfuRoundRobin: true, recorderRoundRobin: false };
+  if (typeof allocation.sfuRoundRobin !== "boolean" || typeof allocation.recorderRoundRobin !== "boolean") {
+    return error(400, "Chọn chế độ quay vòng cho website.");
+  }
   const backup = input.backup === undefined ? (saved?.backup ?? defaultBackup) : readBackup(input.backup);
   const registeredOn = input.registeredOn ?? (site ? site.registered_on : localDate());
   const expiresOn = input.expiresOn === undefined ? (site?.expires_on ?? null) : (input.expiresOn === "" ? null : input.expiresOn);
@@ -243,7 +252,8 @@ async function admin(request, env, path, outbound) {
   const id = site?.id ?? crypto.randomUUID().replaceAll("-", "");
   const appId = sfus[0]?.appId ?? ("pending-" + id);
   const appIds = JSON.stringify(sfus.map(entry => entry.appId));
-  const sealed = await seal({ appSecret: sfus[0]?.appSecret ?? null, sfus, recording, backup, setup: saved?.setup },
+  const sealed = await seal({ appSecret: sfus[0]?.appSecret ?? null, sfus, recording, backup,
+    allocation: { sfuRoundRobin: allocation.sfuRoundRobin, recorderRoundRobin: allocation.recorderRoundRobin }, setup: saved?.setup },
     id, configKey);
   const bucket = recording.storage ? recording.storage.account + "/" + recording.storage.bucket : null;
   const enabled = input.enabled === undefined ? (site?.enabled ?? 1) : Number(input.enabled);
@@ -339,6 +349,7 @@ export async function handle(request, env, outbound = fetch) {
       return json({ status: "ok" });
     }
     if (path === "/v1/admin/release" || path === "/v1/admin/backup-stores" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/") ||
+        path === "/v1/admin/native-recorders" || path.startsWith("/v1/admin/native-recorders/") ||
         path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/") ||
         path === "/v1/admin/sfus" || path.startsWith("/v1/admin/sfus/")) return await admin(request, env, path, outbound);
     if (path === "/v1/admin/setup" || path.startsWith("/v1/admin/session/") ||
@@ -350,8 +361,9 @@ export async function handle(request, env, outbound = fetch) {
     const isConfig = path === "/v1/config" && ["GET", "POST"].includes(request.method);
     const isHeartbeat = path === "/v1/client-status" && request.method === "POST";
     const isMetrics = path === "/v1/sfu-metrics" && request.method === "POST";
+    const isRecorderStatus = path === "/v1/native-recorder-status" && request.method === "POST";
     const isBackup = path === "/v1/site-backups" || path.startsWith("/v1/site-backups/");
-    if (!(match || isConfig || isBackup || isHeartbeat || isMetrics)) return error(404, "Not found");
+    if (!(match || isConfig || isBackup || isHeartbeat || isMetrics || isRecorderStatus)) return error(404, "Not found");
     const token = bearer(request);
     const id = request.headers.get("X-Meet-Site") ?? "";
     if (!token || !/^[a-f0-9]{32}$/.test(id)) return error(401, "Website authentication required");
@@ -359,6 +371,7 @@ export async function handle(request, env, outbound = fetch) {
     if (!site || !equal(site.credential_hash, await hash(token))) return error(401, "Website authentication failed");
     if (match) return await sfu(request, match, site, env, outbound);
     if (isMetrics) return await readSiteMetrics(request, env, site);
+    if (isRecorderStatus) return await reportNativeRecorderStatus(request, env, site);
     if (isBackup) return await uploadBackup(request, env, site, path.split("/").slice(3));
     if (isHeartbeat) {
       const { version, updateError } = await jsonBody(request, 1024);
@@ -393,6 +406,8 @@ export async function handle(request, env, outbound = fetch) {
       liveEnabled: live && siteSFUs(site, config).some(entry => entry.enabled), revision: site.revision,
       appId: site.app_id, sfus, expiresOn: site.expires_on,
       recording: await resolveRecording(env, site, config.recording, await assignedRecorders(env, site)),
+      ...(local ? { allocation: config.allocation ?? { sfuRoundRobin: true, recorderRoundRobin: false },
+        nativeRecorders: await nativeRecorderConfig(env, site.id) } : {}),
       backup: (await backupSchedule(env, site)) ? { automatic: false, intervalHours: 24 } : config.backup ?? defaultBackup,
       backupRequestedAt: site.backup_requested_at,
       update: latest?.version === site.requested_version ? latest : null };
@@ -413,7 +428,7 @@ export async function handle(request, env, outbound = fetch) {
 export default {
   fetch(request, env) { return handle(request, env); },
   async scheduled(event, env) {
-    await Promise.all([scheduledSiteBackups(env, new Date(event.scheduledTime)), checkDueSFUs(env), checkDueRecorders(env)]);
+    await Promise.all([scheduledSiteBackups(env, new Date(event.scheduledTime)), checkDueSFUs(env)]);
     if (new Date(event.scheduledTime).getUTCMinutes() % 30 === 0) await Promise.all([scheduledBackups(env), sweepAccounts(env)]);
   },
 };

@@ -4,7 +4,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
   const editor = byId("editor");
   const form = byId("dialog-form");
   const state = { user: null, next: null, search: "", backupNext: null, backupSearch: "",
-    sfuNext: null, sfuSearch: "", today: "", tab: "websites" };
+    sfuNext: null, sfuSearch: "", recorderNext: null, recorderSearch: "", today: "", tab: "websites" };
   const date = value => value ? value.split("-").reverse().join("/") : "—";
   const timestamp = value => value ? new Intl.DateTimeFormat("vi-VN", {
     dateStyle: "short", timeStyle: "short", timeZone: "Asia/Bangkok",
@@ -180,28 +180,6 @@ export const dashboardScript = String.raw`(function startDashboard() {
     });
   }
 
-  function repeatFields(items, makeFields, label, limit) {
-    const list = element("div", undefined, "resource-list");
-    function add(value) {
-      const row = element("div", undefined, "resource-row");
-      row.append(makeFields(value), controls(action("Bỏ dòng", () => row.remove())));
-      list.append(row);
-    }
-    for (const item of items) add(item);
-    const button = action(label, () => {
-      if (list.children.length >= limit) throw new Error("Đã đạt giới hạn " + limit + " mục.");
-      add({});
-    });
-    return {
-      list,
-      button,
-      values() {
-        return Array.from(list.children, row => Object.fromEntries(Array.from(row.querySelectorAll("input"), input =>
-          [input.name, input.type === "checkbox" ? input.checked : input.value])));
-      },
-    };
-  }
-
   function publishRelease() {
     return api("/v1/admin/release").then(({ release }) => {
       openEditor("Phiên bản website", [
@@ -258,8 +236,9 @@ export const dashboardScript = String.raw`(function startDashboard() {
         await showSFUs();
         say("main-feedback", result.state === "online" ? "Kết nối SFU thành công." : connectionError(result, "SFU chưa kết nối được."), result.state === "online");
       }));
-      if (!sfu.domain) operations.append(action("Xóa", async () => {
-        if (!window.confirm("Xóa SFU " + sfu.name + " khỏi Meet API?")) return;
+      operations.append(action("Xóa", async () => {
+        const target = sfu.domain ? " và gỡ khỏi " + sfu.domain : "";
+        if (!window.confirm("Xóa SFU " + sfu.name + " khỏi Meet API" + target + "?")) return;
         await api(path, "DELETE");
         await showSFUs();
       }));
@@ -323,39 +302,27 @@ export const dashboardScript = String.raw`(function startDashboard() {
   }
 
   async function editSite(domain, isNew = false) {
-    const [site, { nodes: recorderNodes }] = await Promise.all([api(sitePath(domain)), api("/v1/admin/recorders")]);
+    const site = await api(sitePath(domain));
     const recording = site.recording;
     const advanced = element("details");
-    const recorders = repeatFields(recording.recorders, node => grid(
-      field("Địa chỉ máy ghi Cloudflare", "origin", { type: "url", value: node.origin || "" }),
-      field("Token máy ghi", "token", { type: "password", autocomplete: "off" })), "Thêm máy ghi", 8);
-    const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Cụm máy ghi cục bộ"], ["cloudflare", "Máy ghi đã cấp (Cloudflare)"]];
-    const mode = choice("Chế độ ghi", "mode", modes, recording.mode);
-    const recorderPanel = element("div", undefined, "resource-list");
-    const available = element("fieldset", undefined, "resource-list");
-    available.append(element("legend", "Máy ghi được cấp"));
-    const orderedNodes = [...site.recorderIds.map(id => recorderNodes.find(node => node.id === id)).filter(Boolean),
-      ...recorderNodes.filter(node => !site.recorderIds.includes(node.id))];
-    for (const node of orderedNodes) {
-      available.append(field(node.name + " · " + node.origin, "recorderId", {
-        type: "checkbox", value: node.id, checked: site.recorderIds.includes(node.id),
-      }));
-    }
-    if (!recorderNodes.length) available.append(element("p", "Thêm máy ghi trong mục Cài đặt.", "hint"));
-    const legacy = element("details");
-    legacy.append(element("summary", "Kết nối máy ghi bằng mã riêng"), recorders.list, controls(recorders.button));
-    const synchronize = () => { recorderPanel.hidden = mode.querySelector("select").value !== "cloudflare"; };
-    mode.addEventListener("change", synchronize);
-    recorderPanel.append(available, legacy);
-    synchronize();
-    advanced.append(element("summary", "Máy ghi và R2 video"),
-      grid(mode,
+    const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Máy ghi cục bộ"]];
+    const legacy = recording.mode === "cloudflare";
+    if (legacy) modes.unshift(["", "Đang dùng cấu hình ghi cũ"]);
+    advanced.append(element("summary", "Ghi hình và kho video"),
+      grid(choice("Chế độ ghi", "mode", modes, legacy ? "" : recording.mode),
         field("Ngày giữ video", "retentionDays", { type: "number", min: "1", max: "3650", value: String(recording.retentionDays) }),
         field("R2 Account ID", "r2Account", { value: recording.storage?.account || "" }),
         field("R2 Bucket", "r2Bucket", { value: recording.storage?.bucket || "" }),
         field("R2 Access Key", "r2Access", { type: "password", autocomplete: "off" }),
-        field("R2 Secret Key", "r2Secret", { type: "password", autocomplete: "off" })), recorderPanel,
-      element("p", "Khóa đã lưu được giữ khi bạn để ô khóa trống.", "hint"));
+        field("R2 Secret Key", "r2Secret", { type: "password", autocomplete: "off" })),
+      element("p", "Ghép máy Windows/Ubuntu trong Cài đặt → Máy ghi cục bộ. Để trống ô khóa để giữ khóa đã lưu.", "hint"));
+    if (legacy) advanced.append(element("p", "Chọn Máy ghi cục bộ để áp dụng cho các buổi mới.", "hint"));
+    const allocation = element("details");
+    allocation.open = true;
+    allocation.append(element("summary", "Quay vòng thiết bị"),
+      grid(field("Quay vòng SFU", "sfuRoundRobin", { type: "checkbox", checked: site.allocation.sfuRoundRobin }),
+        field("Quay vòng máy ghi cục bộ", "recorderRoundRobin", { type: "checkbox", checked: site.allocation.recorderRoundRobin })),
+      element("p", "Buổi mới lần lượt dùng thiết bị đủ điều kiện. Thiết bị đang phục vụ giữ buổi đã nhận.", "hint"));
 
     const connection = element("details");
     connection.open = true;
@@ -402,7 +369,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
       }, "primary")));
     }
 
-    const nodes = [dateFields(site), connection, versions, advanced,
+    const nodes = [dateFields(site), connection, versions, allocation, advanced,
       field("Cho phép sử dụng Live", "siteEnabled", { type: "checkbox", checked: site.enabled })];
     if (site.connected) {
       nodes.push(controls(action("Thu hồi kết nối VPS", async () => {
@@ -418,12 +385,13 @@ export const dashboardScript = String.raw`(function startDashboard() {
     openEditor(domain, nodes, { label: "Lưu website", async run(data) {
       const payload = {
         ...datesPayload(data), revision: site.revision, enabled: data.has("siteEnabled"),
-        recorderIds: data.get("mode") === "cloudflare" ? data.getAll("recorderId") : site.recorderIds,
-        recording: { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30,
-          recorders: recorders.values().filter(item => item.origin) },
+        allocation: { sfuRoundRobin: data.has("sfuRoundRobin"), recorderRoundRobin: data.has("recorderRoundRobin") },
       };
-      if (data.get("r2Bucket")) payload.recording.storage = { account: data.get("r2Account"), bucket: data.get("r2Bucket"),
-        access: data.get("r2Access"), secret: data.get("r2Secret") };
+      if (data.get("mode")) {
+        payload.recording = { mode: data.get("mode"), retentionDays: Number(data.get("retentionDays")) || 30 };
+        if (data.get("r2Bucket")) payload.recording.storage = { account: data.get("r2Account"), bucket: data.get("r2Bucket"),
+          access: data.get("r2Access"), secret: data.get("r2Secret") };
+      }
       await api(sitePath(domain), "PUT", payload);
       await showSites();
       await editSite(domain);
@@ -568,148 +536,104 @@ export const dashboardScript = String.raw`(function startDashboard() {
     await refresh();
   }
 
-  async function showRecorders() {
-    const { nodes } = await api("/v1/admin/recorders");
+  async function showRecorders(append = false) {
+    const base = "/v1/admin/native-recorders";
+    const params = new URLSearchParams({ q: state.recorderSearch,
+      ...(append && state.recorderNext ? { after: state.recorderNext } : {}) });
+    const { nodes, next } = await api(base + "?" + params);
     const list = byId("recorder-list");
-    list.replaceChildren();
-    if (!nodes.length) {
-      const row = element("tr");
-      const empty = cell("Máy ghi", "Chưa có máy ghi.");
-      empty.colSpan = 6;
-      row.append(empty);
-      list.append(row);
-    }
+    if (!append) list.replaceChildren();
+    state.recorderNext = next;
     for (const node of nodes) {
+      const now = Date.now() / 1000;
+      const online = !!node.lastSeen && now - node.lastSeen <= 90;
+      const statusView = !node.enabled ? ["Tạm dừng", "off"] : online ? ["Đã kết nối", "ok"] :
+        node.lastSeen ? ["Mất kết nối", "off"] : now >= node.expiresAt ? ["Hết hạn mã ghép", "off"] : ["Chờ ghép máy", "warn"];
+      const status = element("div");
+      status.append(element("span", statusView[0], "status " + statusView[1]));
+      if (node.lastSeen) status.append(element("div", timestamp(node.lastSeen), "hint"));
+      const name = element("div", node.name);
+      if (node.platform) name.append(element("div", (node.platform === "win32" ? "Windows" : "Ubuntu/Linux") + " · " + node.version, "hint"));
+      const resource = base + "/" + node.id;
       const row = element("tr");
-      const operations = controls();
-      if (state.user.role === "admin") operations.append(action("Phân phối website", () => recorderSites(node)), action("Kiểm tra", async () => {
-        const result = await api("/v1/admin/recorders/" + node.id + "/check", "POST", {});
-        await showRecorders();
-        say("main-feedback", result.state === "online" ? "Máy ghi đang kết nối." : connectionError(result, "Máy ghi chưa phản hồi."), result.state === "online");
-      }), action("Giới hạn", () => recorderCapacity(node)));
-      if (state.user.role === "admin" && node.assigned_count === 0) operations.append(action("Xóa", async () => {
-        if (!window.confirm("Xóa máy ghi " + node.name + " khỏi danh sách?")) return;
-        await api("/v1/admin/recorders/" + node.id, "DELETE");
-        await showRecorders();
-      }));
-      const status = connectionState(node.state, node.checkedAt);
-      if (!node.enabled) status.append(element("div", "Đã tắt nhận lượt ghi", "hint"));
-      row.append(cell("Máy ghi", node.name), cell("Địa chỉ HTTPS", node.origin),
-        cell("Website được cấp", String(node.assigned_count)), cell("Kết nối", status),
-        cell("Lớp ghi", (node.active ?? "—") + " / " + (node.capacity ?? "—")), cell("Thao tác", operations));
+      row.append(cell("Máy ghi", name), cell("Website", node.domain), cell("Kết nối", status),
+        cell("Lớp ghi", online ? (node.busy ? "1 / 1" : "0 / 1") : "—"), cell("Thao tác", controls(
+          action(node.enabled ? "Tạm dừng" : "Bật lại", async () => {
+            await api(resource, "PUT", { enabled: !node.enabled });
+            await showRecorders();
+            say("main-feedback", node.enabled ? "Đã tạm dừng nhận buổi mới." : "Đã bật nhận buổi mới.", true);
+          }),
+          action("Xóa", async () => {
+            if (!window.confirm("Xóa máy ghi " + node.name + " khỏi " + node.domain + "? Máy sẽ dừng nhận buổi mới.")) return;
+            await api(resource, "DELETE");
+            await showRecorders();
+            say("main-feedback", "Đã xóa máy ghi cục bộ.", true);
+          }))));
       list.append(row);
     }
+    if (!list.children.length) list.append(emptyRow(5, "Chưa có máy ghi cục bộ phù hợp."));
+    byId("more-recorders").hidden = !next;
   }
 
-  function recorderCapacity(node) {
-    openEditor("Giới hạn máy ghi · " + node.name, [grid(
-      field("Lớp ghi đồng thời", "limit", { type: "number", min: 0, max: 100, placeholder: "Giữ giới hạn hiện tại", value: node.capacity ?? "" }),
-      field("Nhận lượt ghi mới", "enabled", { type: "checkbox", checked: !!node.enabled })),
-      element("p", "Giới hạn bằng 0 sẽ dừng nhận lượt ghi mới. Các lượt đã được cấp giữ máy ghi khi hoàn tất.", "hint")],
-    { label: "Lưu giới hạn", async run(data) {
-      const path = "/v1/admin/recorders/" + node.id;
-      if (data.get("limit") !== "" && Number(data.get("limit")) !== node.capacity) {
-        await api(path + "/check", "POST", { limit: Number(data.get("limit")) });
-      }
-      await api(path, "PUT", { enabled: data.has("enabled") });
-      closeEditor();
-      await showRecorders();
-      say("main-feedback", "Đã lưu cấu hình máy ghi.", true);
-    } });
-  }
-
-  async function recorderSites(node) {
-    const path = "/v1/admin/recorders/" + node.id + "/sites";
-    const search = field("Tìm tên miền", "q", { type: "search" });
-    const list = element("div", undefined, "resource-list");
-    const changes = new Map();
-    let next = null;
-    let query = "";
-    const more = action("Tải thêm", () => refresh(true));
-    async function refresh(append = false) {
-      if (!append) query = search.querySelector("input").value.trim();
-      const params = new URLSearchParams({ q: query, ...(append && next ? { after: next } : {}) });
-      const data = await api(path + "?" + params);
-      next = data.next;
-      if (!append) list.replaceChildren();
-      for (const site of data.sites) {
-        const assigned = !!site.assigned;
-        const label = site.domain + (assigned && site.enabled ? " · Cần tạm dừng Live để gỡ" : "");
-        const row = field(label, "domain", { type: "checkbox", checked: changes.get(site.domain)?.assigned ?? assigned,
-          disabled: assigned && !!site.enabled });
-        const input = row.querySelector("input");
-        input.addEventListener("change", () => {
-          if (input.checked === assigned) changes.delete(site.domain);
-          else changes.set(site.domain, { domain: site.domain, revision: site.revision, assigned: input.checked });
-        });
-        list.append(row);
-      }
-      if (!list.children.length) list.append(element("p", "Chưa có website phù hợp.", "muted"));
-      more.hidden = !next;
-    }
-    openEditor("Phân phối máy ghi · " + node.name, [search, controls(action("Tìm", () => refresh())), list, controls(more),
-      element("p", "Sau khi cấp máy, chọn chế độ Máy ghi đã cấp và kho video trong Chi tiết của từng website để bật ghi hình.", "hint")],
-    { label: "Lưu phân phối", async run() {
-      const pending = [...changes.values()];
-      if (!pending.length) return say("dialog-feedback", "Chưa có thay đổi.", true);
-      const errors = [];
-      for (let i = 0; i < pending.length; i += 5) {
-        const data = await api(path, "PUT", { changes: pending.slice(i, i + 5) });
-        for (const result of data.results) {
-          changes.delete(result.domain);
-          if (result.error) errors.push(result.domain + " — " + result.error);
-        }
-      }
-      await Promise.all([showRecorders(), refresh()]);
-      say("dialog-feedback", errors.length ? errors.join("\n") : "Đã lưu phân phối máy ghi.", !errors.length);
-    } });
-    await refresh();
-  }
-
-  function recorderGuide() {
-    const address = location.origin;
-    const instructions = element("ol", undefined, "resource-list");
-    for (const line of [
-      "Máy ghi Cloudflare. Triển khai Worker ghi hình của Meet Server từ runtime/cloud-recorder. Đặt RECORDER_SECRET ở Worker ghi hình rồi nhập cùng mã tại Thêm máy ghi.",
-      "Địa chỉ HTTPS. Có thể dùng " + address + " nếu Cloudflare định tuyến riêng /request và /capacity tới Worker ghi hình. Nếu cần nhiều máy ghi hoặc tên miền độc lập với Meet API, dùng tên miền phụ riêng cho từng Worker.",
-      "Máy Windows 10/11 x64. Trong trung tâm Meet Server có chức năng Cụm máy ghi, tạo mã đăng ký rồi tải và chạy EXE của trung tâm. Nhập địa chỉ HTTPS của trung tâm đó và mã đăng ký khi được hỏi.",
-      "Máy Ubuntu 22.04/24.04 x64. Tải bộ cài từ trung tâm Cụm máy ghi, chạy lệnh dưới đây và nhập mã khi được hỏi. Thay recorder.example.org bằng địa chỉ HTTPS của trung tâm.",
-    ]) instructions.append(element("li", line));
+  function recorderGuide(node) {
+    const release = "https://github.com/lehuunghi/meet-server/releases/download/recorder-agent-v0.7.3/";
+    const asset = (name, filename) => {
+      const link = element("a", name, "button");
+      link.href = release + filename;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      return link;
+    };
+    const windows = "meet-recorder-windows-x64-setup.exe";
+    const ubuntu = "meet-recorder-linux-x64.tar.gz";
     const command = element("pre");
-    command.append(element("code", "curl -fsSLo meet-recorder-install.sh https://recorder.example.org/api/recorder-agent/install.sh\nsudo bash meet-recorder-install.sh --server https://recorder.example.org"));
-    const upstream = element("a", "Tài liệu Meet Server");
-    upstream.href = "https://github.com/lehuunghi/meet-server#10-m%C3%A1y-ghi-windowsubuntu";
-    upstream.target = "_blank";
-    upstream.rel = "noopener noreferrer";
-    openEditor("Hướng dẫn cài đặt máy ghi", [instructions, command,
-      element("p", "Mã đăng ký của máy Windows/Ubuntu do trung tâm Cụm máy ghi cấp. Meet API chỉ phân phối các máy ghi Cloudflare đã khai báo ở mục này.", "hint"), upstream]);
+    command.append(element("code", "sha256sum -c " + ubuntu + ".sha256\n" +
+      "tar -xzf " + ubuntu + "\nsudo bash meet-recorder-linux-x64/install-linux.sh"));
+    const details = [
+      element("p", "Tải gói phù hợp bằng tài khoản GitHub có quyền vào kho Meet Server.", "hint"),
+      element("h3", "Windows x64"),
+      controls(asset("Tải bộ cài Windows", windows), asset("Tải SHA-256", windows + ".sha256")),
+      element("p", "Đối chiếu SHA-256, chạy bộ cài với quyền quản trị rồi nhập địa chỉ website và mã ghép.", "hint"),
+      element("h3", "Ubuntu x64"),
+      controls(asset("Tải gói Ubuntu", ubuntu), asset("Tải SHA-256", ubuntu + ".sha256")),
+      element("p", "Mở terminal tại thư mục chứa hai tệp, chạy các lệnh dưới đây và nhập thông tin khi được hỏi.", "hint"),
+      command,
+    ];
+    if (node) {
+      details.unshift(
+        field("Địa chỉ website", "recorderOrigin", { readOnly: true, value: "https://" + node.domain }),
+        field("Mã ghép máy", "recorderCode", { readOnly: true, value: node.code, autocomplete: "off" }),
+        controls(action("Sao chép mã", async () => {
+          await navigator.clipboard.writeText(node.code);
+          say("dialog-feedback", "Đã sao chép mã ghép.", true);
+        })),
+        element("p", "Mã dùng một lần đến " + timestamp(node.expiresAt) +
+          ". Nếu website chưa nhận mã, đợi lần đồng bộ kế tiếp rồi nhập lại.", "hint"));
+    }
+    openEditor(node ? "Ghép máy · " + node.name : "Cài đặt máy ghi cục bộ", details);
   }
 
-  function recorderEditor() {
-    const secret = field("Mã máy ghi (RECORDER_SECRET)", "secret", { type: "password", required: true, pattern: "[a-f0-9]{64}", autocomplete: "off" });
-    const input = secret.querySelector("input");
-    openEditor("Thêm máy ghi", [
-      field("Tên máy ghi", "name", { required: true, maxLength: 100 }),
-      field("Địa chỉ HTTPS", "origin", { type: "url", required: true }),
-      secret, controls(action("Tạo mã mới", () => {
-        if (input.value && !window.confirm("Thay mã đang nhập bằng mã ngẫu nhiên mới?")) return;
-        input.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), value => value.toString(16).padStart(2, "0")).join("");
-      }), action("Sao chép mã", async () => {
-        if (!input.value || !input.checkValidity()) throw new Error("Nhập hoặc tạo mã máy ghi trước.");
-        await navigator.clipboard.writeText(input.value);
-        say("dialog-feedback", "Đã sao chép mã máy ghi.", true);
-      }), action("Hướng dẫn cài đặt", () => {
-        if (form.querySelector('input[name="name"]').value || form.querySelector('input[name="origin"]').value || input.value) {
-          if (!window.confirm("Mở hướng dẫn và bỏ thông tin chưa lưu?")) return;
-        }
-        recorderGuide();
-      })),
-      element("p", "Đặt cùng mã trên Worker ghi hình. Meet API tự cấp khóa riêng cho mỗi website sau khi phân phối.", "hint"),
-    ], { label: "Lưu máy ghi", async run(data) {
-      const node = await api("/v1/admin/recorders", "POST", Object.fromEntries(data));
+  async function recorderEditor() {
+    const { sites } = await api("/v1/admin/sites");
+    const options = element("datalist");
+    options.id = "native-recorder-sites";
+    for (const site of sites.filter(entry => entry.connected)) {
+      const option = element("option");
+      option.value = site.domain;
+      options.append(option);
+    }
+    const domain = field("Website", "domain", { required: true, autocomplete: "off", placeholder: "truong.example.org" });
+    domain.querySelector("input").setAttribute("list", options.id);
+    openEditor("Thêm máy ghi cục bộ", [
+      grid(field("Tên máy ghi", "name", { required: true, maxLength: 100 }), domain),
+      options,
+      element("p", "Mỗi lần ghép kết nối một dịch vụ ghi với một website. Bạn có thể ghép nhiều máy cho cùng website.", "hint"),
+    ], { label: "Tạo mã ghép", async run(data) {
+      const node = await api("/v1/admin/native-recorders", "POST", {
+        name: data.get("name"), domain: data.get("domain").trim().toLowerCase(),
+      });
+      recorderGuide(node);
       await showRecorders();
-      await recorderSites(node);
-      say("dialog-feedback", "Đã thêm máy ghi. Chọn website được cấp.", true);
     } });
   }
 
@@ -787,7 +711,9 @@ export const dashboardScript = String.raw`(function startDashboard() {
     say("main-feedback");
     if (tab === "accounts") await showAccounts();
     else if (tab === "backups") await showBackupSites();
-    else if (tab === "settings") await Promise.all([showRecorders(), ...(state.user.role === "admin" ? [showSFUs()] : [])]);
+    else if (tab === "settings") {
+      if (state.user.role === "admin") await Promise.all([showRecorders(), showSFUs()]);
+    }
     else await showSites();
   }
 
@@ -799,7 +725,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     byId("nav").hidden = user.mustChange;
     byId("accounts-tab").hidden = user.role !== "admin";
     byId("publish-release").hidden = user.role !== "admin";
-    byId("new-recorder").hidden = user.role !== "admin";
+    byId("native-recorder-settings").hidden = user.role !== "admin";
     byId("sfu-settings").hidden = user.role !== "admin";
     byId("restore-button").hidden = user.role !== "admin";
     if (user.mustChange) password();
@@ -820,6 +746,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
   bind("new-account", () => accountEditor());
   bind("new-recorder", recorderEditor);
   bind("recorder-guide", recorderGuide);
+  bind("more-recorders", () => showRecorders(true));
   bind("new-sfu", () => editSFU());
   bind("more-sfus", () => showSFUs(true));
   bind("more-backups", () => showBackupSites(true));
@@ -829,7 +756,8 @@ export const dashboardScript = String.raw`(function startDashboard() {
   bind("settings-tab", () => showTab("settings"));
   bind("more-sites", () => showSites(true));
   bind("restore-button", restore);
-  for (const [id, key, refresh] of [["sfu-search", "sfuSearch", showSFUs], ["backup-search", "backupSearch", showBackupSites]]) {
+  for (const [id, key, refresh] of [["sfu-search", "sfuSearch", showSFUs], ["backup-search", "backupSearch", showBackupSites],
+    ["recorder-search", "recorderSearch", showRecorders]]) {
     byId(id).addEventListener("submit", async event => {
       event.preventDefault();
       state[key] = new FormData(event.currentTarget).get("q");

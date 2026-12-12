@@ -40,7 +40,7 @@ test("only authenticated local clients receive their own media credentials and c
 
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql", "0005_operations.sql"]) {
+  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql", "0005_operations.sql", "0006_native_recorders.sql"]) {
     sqlite.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
   }
   const DB = { prepare(sql) {
@@ -560,6 +560,59 @@ test("backup schedule runs once on the chosen day and deletion is scoped to the 
   assert.equal((await worker.call(copy + "?store=secondary", "DELETE", adminToken, { confirmName: items[0].name })).status, 200);
   assert.equal((await worker.call(copy + "?store=secondary", "GET", adminToken)).status, 404);
   assert.equal((await worker.call(copy, "GET", adminToken)).status, 200);
+});
+
+test("native recorder pairing and rotating policies are scoped to the connected website", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const section = "/v1/admin/native-recorders";
+  const nextSite = "school2.edu.vn";
+  const allocation = { sfuRoundRobin: false, recorderRoundRobin: true };
+  await worker.admin(domain, { allocation });
+  await worker.admin(nextSite, {});
+  const add = () => worker.call(section, "POST", adminToken, { name: "Máy ghi phòng họp", domain });
+  assert.equal((await add()).status, 409);
+  worker.setProof(await hash(token));
+  const { id } = await (await worker.enroll(domain, token)).json();
+  worker.setProof(await hash(other));
+  const { id: nextId } = await (await worker.enroll(nextSite, other)).json();
+  const response = await add();
+  assert.equal(response.status, 201);
+  const node = await response.json();
+  assert.match(node.code, /^[a-f0-9]{64}$/);
+  const config = async (credential, siteId, local = true) => (await worker.call("/v1/config", "GET", credential, undefined,
+    siteId, local ? { "X-Meet-Config": "local-v1" } : {})).json();
+  const settings = await config(token, id);
+  assert.deepEqual(settings.allocation, allocation);
+  assert.equal(settings.nativeRecorders[0].enrollmentHash, await hash(node.code));
+  assert.deepEqual((await config(other, nextId)).nativeRecorders, []);
+  assert.equal((await config(token, id, false)).nativeRecorders, undefined);
+  const report = { nodes: [{ id: node.id, platform: "linux", version: "2", lastSeen: Math.floor(Date.now() / 1000), busy: false }] };
+  assert.equal((await worker.call("/v1/native-recorder-status", "POST", other, report, nextId)).status, 200);
+  assert.ok((await config(token, id)).nativeRecorders[0].enrollmentHash);
+  assert.equal((await worker.call("/v1/native-recorder-status", "POST", token, report, id)).status, 200);
+  assert.equal((await config(token, id)).nativeRecorders[0].enrollmentHash, undefined);
+  assert.ok(!(await (await worker.call(section, "GET", adminToken)).text()).includes(node.code));
+  assert.equal((await worker.call(section + "/" + node.id, "PUT", adminToken, { enabled: false })).status, 200);
+  assert.equal((await config(token, id)).nativeRecorders[0].enabled, false);
+  assert.equal((await worker.call(section + "/" + node.id, "DELETE", adminToken)).status, 200);
+  assert.deepEqual((await config(token, id)).nativeRecorders, []);
+});
+
+test("SFU can be deleted directly from settings after its website is paused", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  await worker.admin(domain, { appId: "old-app", appSecret: providerSecret });
+  const path = "/v1/admin/sfus/old-app";
+  assert.equal((await worker.call(path, "DELETE", adminToken)).status, 409);
+  await worker.admin(domain, { enabled: false });
+  assert.equal((await worker.call(path, "DELETE", adminToken)).status, 200);
+  const list = (await (await worker.call("/v1/admin/sfus", "GET", adminToken)).json()).items;
+  assert.deepEqual(list, []);
+  const settings = await (await worker.call("/v1/admin/sites/" + domain, "GET", adminToken)).json();
+  assert.deepEqual(settings.sfus, []);
 });
 
 test("recorder distribution applies only to the selected websites and guards against stale edits", async t => {

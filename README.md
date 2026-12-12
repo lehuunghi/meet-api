@@ -61,29 +61,16 @@ Trong `/admin`, quản trị viên có thể thêm, chỉnh sửa hoặc tìm t�
 
 Tài khoản **Quản trị viên** được tạo, khóa và đặt lại mật khẩu tài khoản khác. Tài khoản **Vận hành** quản lý tên miền và bản sao lưu. Mỗi tài khoản tự đổi mật khẩu. Đổi hoặc đặt lại mật khẩu sẽ thu hồi phiên cũ.
 
-### Ghi hình riêng cho website
+### Ghi hình bằng máy cục bộ
 
-`recording.mode` hỗ trợ `none`, `browser`, `cluster` và `cloudflare`. Các chế độ có ghi yêu cầu bucket R2 riêng với khóa có phạm vi của bucket đó. Cấu hình ví dụ:
+1. Nâng cấp website lên Meet API Client v0.5.4. Mở **Cài đặt → Máy ghi cục bộ → Thêm máy ghi cục bộ**, chọn website và tạo mã ghép dùng một lần trong 10 phút.
+2. Tải bộ cài Windows hoặc gói Ubuntu v0.7.3 từ [bản phát hành Meet Recorder Agent](https://github.com/lehuunghi/meet-server/releases/tag/recorder-agent-v0.7.3). Cần tài khoản GitHub được cấp quyền vào kho Meet Server. Chạy bộ cài bằng quyền quản trị, nhập HTTPS của website và mã ghép. Hộp thoại cài đặt ghi rõ lệnh Ubuntu và tệp kiểm tra SHA-256.
+3. Trong **Website → Chi tiết → Ghi hình và kho video**, chọn **Máy ghi cục bộ** và cấu hình kho video riêng của website.
+4. Trong **Website → Chi tiết → Quay vòng thiết bị**, bật **Quay vòng SFU** và **Quay vòng máy ghi cục bộ** tùy cấu hình. Buổi mới chọn lần lượt giữa các thiết bị đang sẵn sàng. Mỗi dịch vụ máy ghi cục bộ ghép với một website và có một suất ghi.
 
-```json
-{
-  "mode": "cloudflare",
-  "retentionDays": 30,
-  "storage": {
-    "account": "0123456789abcdef0123456789abcdef",
-    "bucket": "recordings-school-a",
-    "access": "R2_ACCESS_KEY",
-    "secret": "R2_SECRET_KEY"
-  },
-  "recorder": {"origin":"https://recorder.example.org","token":"SITE_SPECIFIC_RECORDER_TOKEN"}
-}
-```
+Máy ghi kết nối trực tiếp đến VPS website. Website dùng cấu hình lưu trên VPS khi Meet API tạm gián đoạn. **Tạm dừng** hoặc **Xóa** máy ghi trong Cài đặt có hiệu lực với buổi mới sau khi website đồng bộ. Máy đã nhận việc có thể hoàn tất lượt ghi và tải video theo quyền của lượt đó.
 
-Đăng ký website với dịch vụ máy ghi tương ứng. Với [Worker ghi hình của Meet Server](https://github.com/lehuunghi/meet-server/blob/main/runtime/cloud-recorder/wrangler.jsonc), tạo token 64 ký tự hex theo giao thức của máy ghi với site ID do Meet API cấp và origin HTTPS của website. Có thể tạo site với `mode: none` để lấy ID trước, rồi cập nhật máy ghi. Chế độ `cluster` dùng cụm máy ghi đăng ký ở lõi website theo quy trình upstream. Bộ cài Ubuntu cung cấp website và kết nối, còn máy ghi là dịch vụ tùy chọn triển khai riêng. Khóa SFU được giữ trên Worker, còn khóa R2 riêng của website được cấp cho chính máy chủ website để phục vụ bản ghi.
-
-Trong **Cài đặt → Thêm máy ghi**, nhập địa chỉ HTTPS của Worker ghi hình và tạo hoặc dán `RECORDER_SECRET` gồm 64 ký tự hex. Đặt cùng mã trên Worker ghi hình, lưu rồi bấm **Phân phối website** để chọn nơi được cấp. Dùng **Hướng dẫn cài đặt** để xem luồng Windows và Ubuntu cho cụm máy ghi. Để dùng chung đúng hostname của Meet API, tạo Worker Routes riêng cho `/request` và `/capacity` đến Worker ghi hình. Mỗi máy ghi bổ sung cần origin HTTPS riêng. [Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) Dùng **Kiểm tra** để xem kết nối và số lớp đang ghi. Mục **Giới hạn** ghi mức lớp đồng thời qua API `/capacity` của Worker ghi hình. Meet API kiểm tra lại mỗi 24 giờ và dừng cấp lượt mới cho máy ghi mất kết nối.
-
-Ở chế độ **Cloudflare**, có thể thêm tối đa 8 địa chỉ máy ghi. Mỗi buổi được gán một địa chỉ trong danh sách. Hãy kết thúc các tác vụ ghi đang chạy trước khi gỡ hoặc đổi token máy ghi.
+Danh sách mới quản lý máy Windows/Ubuntu. Website còn cấu hình ghi cũ có thể chọn Máy ghi cục bộ khi sẵn sàng chuyển. Cấu hình máy ghi cũ vẫn đọc được để phục vụ các bản ghi đã gán.
 
 ## Phát hành một đường dẫn cài đặt
 
@@ -132,7 +119,7 @@ Khi Worker có binding `BACKUPS_SECONDARY`, bản sao cấu hình và dữ liệ
 
 ## Máy ghi riêng
 
-Vào **Cài đặt → Máy ghi** để thêm địa chỉ HTTPS và khóa `RECORDER_SECRET` của từng máy ghi hỗ trợ giao thức Meet Cloud Recorder. Vào **Website → Chi tiết → Máy ghi và R2 video**, chọn **Máy ghi đã cấp (Cloudflare)**, đánh dấu các máy cần dùng và điền kho video. VPS nhận khóa riêng theo từng website. Tạm dừng Live trước khi gỡ máy đang được sử dụng.
+Máy ghi Windows/Ubuntu được ghép với website trong **Cài đặt → Máy ghi cục bộ**. Sau khi kết nối, đặt chế độ ghi và quay vòng trong **Chi tiết** website.
 
 ## Mở rộng website
 

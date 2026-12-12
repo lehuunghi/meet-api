@@ -116,14 +116,23 @@ const html = `<!doctype html>
         <div class="panel-end"><button type="button" id="more-sfus" hidden>Tải thêm</button></div>
       </div>
     </section>
-    <div class="section-head">
-      <div><h2>Máy ghi</h2><p>Khai báo máy ghi và chọn các website được cấp.</p></div>
-      <div class="actions"><button type="button" id="recorder-guide">Hướng dẫn cài đặt</button><button type="button" class="primary" id="new-recorder" hidden>Thêm máy ghi</button></div>
-    </div>
-    <div class="panel table-wrap"><table>
-      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Website được cấp</th><th scope="col">Kết nối</th><th scope="col">Lớp ghi</th><th scope="col">Thao tác</th></tr></thead>
-      <tbody id="recorder-list"></tbody>
-    </table></div>
+    <section id="native-recorder-settings" hidden>
+      <div class="section-head">
+        <div><h2>Máy ghi cục bộ</h2><p>Ghép máy Windows hoặc Ubuntu với website.</p></div>
+        <div class="actions"><button type="button" id="recorder-guide">Hướng dẫn cài đặt</button><button type="button" class="primary" id="new-recorder">Thêm máy ghi cục bộ</button></div>
+      </div>
+      <div class="panel">
+        <form id="recorder-search" class="toolbar">
+          <label class="search-label">Tìm máy ghi hoặc website<input name="q" type="search"></label>
+          <button type="submit">Tìm</button>
+        </form>
+        <div class="table-wrap"><table>
+          <thead><tr><th scope="col">Máy ghi</th><th scope="col">Website</th><th scope="col">Kết nối</th><th scope="col">Lớp ghi</th><th scope="col">Thao tác</th></tr></thead>
+          <tbody id="recorder-list"></tbody>
+        </table></div>
+        <div class="panel-end"><button type="button" id="more-recorders" hidden>Tải thêm</button></div>
+      </div>
+    </section>
   </section>
   <p class="feedback main-feedback" id="main-feedback" role="status"></p>
 </main>

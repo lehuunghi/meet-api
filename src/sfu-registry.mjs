@@ -77,15 +77,39 @@ export async function manageSFUs(request, env, path, person, outbound) {
     return result ? json(result) : error(404, "SFU không còn hoặc vừa thay đổi.");
   }
   if (operation) return error(404, "Không tìm thấy chức năng.");
-  if (request.method === "DELETE") {
-    if (await owner(env, appId)) return error(409, "Gỡ SFU khỏi website trước khi xóa.");
-    const removed = await env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ? AND NOT EXISTS
-      (SELECT 1 FROM site_sfu_apps WHERE app_id = ?)`).bind(appId, appId).run();
-    if (removed.meta.changes) await clearCheck(env, "sfu", appId).run();
-    return removed.meta.changes ? json({}) : error(409, "SFU không còn hoặc đã được cấp cho website.");
-  }
+  if (request.method === "DELETE") return deleteSFU(env, appId);
   if (request.method !== "PUT") return error(405, "Thao tác không hợp lệ.");
   return updateSFU(request, env, appId);
+}
+
+async function deleteSFU(env, appId) {
+  const site = await owner(env, appId);
+  const remove = env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ?
+    AND NOT EXISTS (SELECT 1 FROM site_sfu_apps WHERE app_id = ?)`).bind(appId, appId);
+  if (!site) {
+    const removed = await remove.run();
+    if (removed.meta.changes) await clearCheck(env, "sfu", appId).run();
+    return removed.meta.changes ? json({ deleted: true }) : error(409, "SFU không còn hoặc vừa được cấp cho website.");
+  }
+  if (site.enabled) return error(409, "Kết thúc lớp và tạm dừng Live của " + site.domain + " trước khi xóa SFU.");
+  const key = await installationSecret(env, "SITE_CONFIG_KEY");
+  const config = await unseal(site.sealed_config, site.id, key);
+  const pool = siteSFUs(site, config).filter(provider => provider.appId !== appId);
+  config.sfus = pool;
+  config.appSecret = pool[0]?.appSecret ?? null;
+  const sealed = await seal(config, site.id, key);
+  const [changed] = await env.DB.batch([
+    env.DB.prepare(`UPDATE sites SET sealed_config = ?, app_id = ?, sfu_app_ids = ?, revision = revision + 1
+      WHERE id = ? AND revision = ? AND enabled = 0 AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM sfu_site_metrics WHERE site_id = ? AND active_rooms > 0 AND reported_at > ?)`)
+      .bind(sealed, pool[0]?.appId ?? "pending-" + site.id, JSON.stringify(pool.map(provider => provider.appId)),
+        site.id, site.revision, site.id, site.id, nowSeconds() - 900),
+    env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ? AND EXISTS
+      (SELECT 1 FROM sites WHERE id = ? AND sealed_config = ?)`).bind(appId, site.id, sealed),
+  ]);
+  if (!changed.meta.changes) return error(409, "SFU còn lớp hoạt động hoặc website vừa thay đổi. Kiểm tra trước khi thử lại.");
+  await clearCheck(env, "sfu", appId).run();
+  return json({ deleted: true });
 }
 
 async function updateSFU(request, env, appId) {
