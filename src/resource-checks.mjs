@@ -4,10 +4,10 @@ export async function probeConnection(outbound, url, secret, payload, validate) 
   try {
     const response = await outbound(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(8000),
       headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    if ([401, 403, 404].includes(response.status)) return { state: "offline" };
-    if (!response.ok) return { state: "retry" };
+    if ([401, 403, 404].includes(response.status)) return { state: "offline", httpStatus: response.status };
+    if (!response.ok) return { state: "retry", httpStatus: response.status };
     const result = validate(await response.json());
-    return result ? { state: "online", ...result } : { state: "offline" };
+    return result ? { state: "online", ...result } : { state: "offline", httpStatus: response.status };
   } catch { return { state: "retry" }; }
 }
 
@@ -18,8 +18,9 @@ export async function storeCheck(env, kind, id, result) {
     state = CASE WHEN excluded.state = 'retry' AND (state = 'offline' OR failures >= 1) THEN 'offline' ELSE excluded.state END,
     active = excluded.active, capacity = excluded.capacity`).bind(kind, id, nowSeconds(), result.state,
       result.state === "online" ? 0 : 1, result.active ?? null, result.capacity ?? null).run();
-  return env.DB.prepare("SELECT state, checked_at, active, capacity FROM resource_checks WHERE kind = ? AND resource_id = ?")
+  const saved = await env.DB.prepare("SELECT state, checked_at, active, capacity FROM resource_checks WHERE kind = ? AND resource_id = ?")
     .bind(kind, id).first();
+  return { ...saved, ...(result.httpStatus ? { httpStatus: result.httpStatus } : {}) };
 }
 
 export function clearCheck(env, kind, id) {

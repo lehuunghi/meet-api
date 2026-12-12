@@ -53,7 +53,7 @@ Giữ cấu hình có khóa trong tệp chỉ chủ đọc được. Có thể g
 
 Vào **Cài đặt → Cloudflare SFU → Thêm Cloudflare SFU**, điền App ID và App Secret rồi chọn website hoặc để trống để lưu trong danh sách. Một website có tối đa 12 SFU, mỗi ứng dụng cấp cho một website. Muốn chuyển ứng dụng sang website khác, gỡ khỏi website cũ và thay App Secret trên Cloudflare. Meet API kiểm tra kết nối mỗi 24 giờ, dừng phân lớp mới khi mất kết nối và tự dùng lại khi kiểm tra thành công. Chọn **Kiểm tra** để chạy ngay. [Cloudflare Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/)
 
-Meet API Client v0.5.2 áp dụng giới hạn lớp đồng thời và báo cáo số liệu lên Meet API. Mốc 85% của hạn mức GB/tháng dùng số liệu WebRTC ước tính để dừng phân lớp mới. Lớp đã cấp SFU giữ kết nối hiện tại. Hóa đơn Cloudflare dùng số liệu của nhà cung cấp.
+Meet API Client v0.5.3 áp dụng giới hạn lớp đồng thời và báo cáo số liệu lên Meet API. Mốc 85% của hạn mức GB/tháng dùng số liệu WebRTC ước tính để dừng phân lớp mới. Lớp đã cấp SFU giữ kết nối hiện tại. Hóa đơn Cloudflare dùng số liệu của nhà cung cấp.
 
 ### Quản trị website và người dùng
 
@@ -117,7 +117,7 @@ Nhập tên miền ở bước cuối. Cần trỏ DNS về VPS và cho phép HT
 
 ## Sao lưu và chuyển Worker
 
-Mở **Sao lưu → Đặt lịch** ở website cần cấu hình. Chọn giờ Việt Nam, lặp hằng ngày hoặc một ngày trong tuần, và loại bản sao cần tạo. Meet API kiểm tra lịch mỗi 5 phút. VPS nhận yêu cầu qua lần đồng bộ gần nhất rồi chạy theo dịch vụ sao lưu đã cài. Dùng **Xem bản sao** để sao lưu ngay, tải, phục hồi cấu hình hoặc xóa từng bản trong kho đang chọn. Xóa ở một kho không xóa bản còn lại.
+Mở **Sao lưu → Đặt lịch** ở website cần cấu hình. Chọn giờ Việt Nam, lặp hằng ngày hoặc một ngày trong tuần, và loại bản sao cần tạo. Meet API kiểm tra lịch mỗi 5 phút. VPS nhận yêu cầu qua lần đồng bộ gần nhất rồi chạy theo dịch vụ sao lưu đã cài. Dùng **Xem bản sao** để sao lưu ngay, tải, phục hồi cấu hình hoặc xóa từng bản trong kho đang chọn. Nút Xóa chỉ áp dụng cho kho đang chọn.
 
 Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB và cấu hình ứng dụng, được mã hóa bằng `age` trước khi tải lên. Chọn kho R2 video riêng trong chi tiết website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
 

@@ -226,6 +226,10 @@ export const dashboardScript = String.raw`(function startDashboard() {
     return entry;
   }
 
+  function connectionError(result, message) {
+    return result.httpStatus ? message + " HTTP " + result.httpStatus + "." : message;
+  }
+
   function emptyRow(columns, message) {
     const row = element("tr");
     const entry = cell("", message);
@@ -252,7 +256,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
       const operations = controls(action("Sửa / Gán website", () => editSFU(sfu)), action("Kiểm tra", async () => {
         const result = await api(path + "/check", "POST", {});
         await showSFUs();
-        say("main-feedback", result.state === "online" ? "Kết nối SFU thành công." : "SFU chưa kết nối được.", result.state === "online");
+        say("main-feedback", result.state === "online" ? "Kết nối SFU thành công." : connectionError(result, "SFU chưa kết nối được."), result.state === "online");
       }));
       if (!sfu.domain) operations.append(action("Xóa", async () => {
         if (!window.confirm("Xóa SFU " + sfu.name + " khỏi Meet API?")) return;
@@ -581,7 +585,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
       if (state.user.role === "admin") operations.append(action("Phân phối website", () => recorderSites(node)), action("Kiểm tra", async () => {
         const result = await api("/v1/admin/recorders/" + node.id + "/check", "POST", {});
         await showRecorders();
-        say("main-feedback", result.state === "online" ? "Máy ghi đang kết nối." : "Máy ghi chưa phản hồi.", result.state === "online");
+        say("main-feedback", result.state === "online" ? "Máy ghi đang kết nối." : connectionError(result, "Máy ghi chưa phản hồi."), result.state === "online");
       }), action("Giới hạn", () => recorderCapacity(node)));
       if (state.user.role === "admin" && node.assigned_count === 0) operations.append(action("Xóa", async () => {
         if (!window.confirm("Xóa máy ghi " + node.name + " khỏi danh sách?")) return;
