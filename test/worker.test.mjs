@@ -13,6 +13,29 @@ const other = "b".repeat(64);
 const adminToken = "c".repeat(64);
 const providerSecret = "private-sfu-secret";
 
+test("only authenticated local clients receive their own media credentials and can revalidate the configuration", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const { id } = await (await worker.admin(domain, { appId: "alpha", appSecret: providerSecret })).json();
+  const headers = { "X-Meet-Config": "local-v1" };
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(domain, token)).status, 200);
+  const legacy = await worker.call("/v1/config", "GET", token, undefined, id);
+  assert.ok(!(await legacy.text()).includes(providerSecret));
+  const first = await worker.call("/v1/config", "GET", token, undefined, id, headers);
+  const tag = first.headers.get("ETag");
+  assert.ok(tag);
+  assert.equal((await first.json()).sfus[0].appSecret, providerSecret);
+  const conditional = { ...headers, "If-None-Match": tag };
+  assert.equal((await worker.call("/v1/config", "GET", other, undefined, id, conditional)).status, 401);
+  assert.equal((await worker.call("/v1/config", "GET", token, undefined, id, conditional)).status, 304);
+  await worker.admin(domain, { enabled: false });
+  const changed = await worker.call("/v1/config", "GET", token, undefined, id, conditional);
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).liveEnabled, false);
+});
+
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
   for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql"]) {

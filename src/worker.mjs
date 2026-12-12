@@ -367,15 +367,23 @@ export async function handle(request, env, outbound = fetch) {
       if (!await saveSetupCode(env, site, config, key)) return error(409, "Website vừa thay đổi. Hãy thử lại.");
       return json({ verified: true });
     }
-    const sfus = siteSFUs(site, config).map(({ appId, weight, enabled }) => ({ appId, weight, enabled }));
+    const local = request.headers.get("X-Meet-Config") === "local-v1";
+    const sfus = siteSFUs(site, config).map(({ appId, appSecret, weight, enabled }) =>
+      local ? { appId, appSecret, weight, enabled } : { appId, weight, enabled });
     const latest = site.requested_version ? await latestRelease(env) : null;
     const live = !!site.enabled && !expired(site);
-    return json({ id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
+    const settings = { id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
       liveEnabled: live && sfus.some(entry => entry.enabled), revision: site.revision,
       appId: site.app_id, sfus, expiresOn: site.expires_on,
       recording: await resolveRecording(env, site, config.recording, await assignedRecorders(env, site)),
       backup: config.backup ?? defaultBackup, backupRequestedAt: site.backup_requested_at,
-      update: latest?.version === site.requested_version ? latest : null });
+      update: latest?.version === site.requested_version ? latest : null };
+    if (!local) return json(settings);
+    const body = JSON.stringify(settings);
+    const etag = '"' + await hash(body) + '"';
+    const headers = { ETag: etag, "Cache-Control": "private, no-store", "Content-Type": "application/json" };
+    if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
+    return new Response(body, { headers });
   } catch (cause) {
     if (cause instanceof SyntaxError) return error(400, "Invalid JSON");
     if (cause instanceof RangeError) return error(413, "Request body too large");
