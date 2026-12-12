@@ -14,18 +14,21 @@ const html = `<!doctype html>
 <body>
 <header class="topbar">
   <div class="top-inner">
-    <a class="brand" href="/admin"><span aria-hidden="true"></span>Meet API</a>
+    <a class="brand" href="/admin">Meet API</a>
     <nav id="nav" hidden aria-label="Quản trị">
-      <button id="websites-tab" class="tab" type="button" aria-current="page">Website</button>
-      <button id="backups-tab" class="tab" type="button">Sao lưu</button>
-      <button id="accounts-tab" class="tab" type="button" hidden>Tài khoản</button>
-      <button id="settings-tab" class="tab" type="button">Cài đặt</button>
+      <button id="websites-tab" class="tab" type="button" aria-current="page"><span class="nav-icon" data-icon="website" aria-hidden="true"></span>Website</button>
+      <button id="backups-tab" class="tab" type="button"><span class="nav-icon" data-icon="backup" aria-hidden="true"></span>Sao lưu</button>
+      <button id="settings-tab" class="tab" type="button"><span class="nav-icon" data-icon="settings" aria-hidden="true"></span>Cài đặt</button>
+      <button id="accounts-tab" class="tab" type="button" hidden><span class="nav-icon" data-icon="account" aria-hidden="true"></span>Tài khoản</button>
     </nav>
-    <div class="header-actions" id="header-actions" hidden>
-      <button type="button" id="password-button" class="quiet">Đổi mật khẩu</button>
-      <button type="button" id="logout">Đăng xuất</button>
-    </div>
   </div>
+  <details class="header-actions" id="header-actions" hidden>
+    <summary aria-label="Menu tài khoản"><span class="nav-icon" data-icon="account" aria-hidden="true"></span></summary>
+    <div class="account-menu">
+      <button type="button" id="password-button" class="quiet">Đổi mật khẩu</button>
+      <button type="button" id="logout" class="quiet">Đăng xuất</button>
+    </div>
+  </details>
 </header>
 <main>
   <section id="first-setup" class="login" hidden aria-labelledby="first-setup-title">
@@ -49,17 +52,20 @@ const html = `<!doctype html>
   </section>
   <section id="websites" hidden>
     <div class="section-head">
-      <div><h1>Website</h1><p>Quản lý kết nối và quyền Live theo tên miền.</p></div>
-      <div class="actions"><button type="button" id="publish-release" hidden>Phiên bản website</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
+      <h1>Website</h1>
     </div>
-    <div class="panel">
-      <form id="search-form" class="toolbar">
-        <label class="search-label">Tìm tên miền<input name="q" type="search" placeholder="Ví dụ truong.edu.vn"></label>
-        <button type="submit">Tìm</button>
+    <div class="site-toolbar">
+      <form id="search-form" class="site-search" role="search">
+        <label class="visually-hidden" for="site-search-input">Tìm tên miền</label>
+        <input id="site-search-input" name="q" type="search" placeholder="Tìm tên miền">
+        <button type="submit" aria-label="Tìm website" class="site-search-button"><span class="search-icon" aria-hidden="true"></span></button>
       </form>
+      <div class="actions"><button type="button" id="publish-release" class="quiet secondary" hidden>Phiên bản website</button><button type="button" class="primary" id="new-site"><span aria-hidden="true">+</span> Thêm website</button></div>
+    </div>
+    <div class="site-table">
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Phiên bản</th><th scope="col">Thao tác</th></tr></thead>
+          <thead><tr><th scope="col">Tên miền</th><th scope="col">Trạng thái</th><th scope="col">Phiên bản</th><th scope="col">Sao lưu VPS gần nhất</th><th scope="col"><span class="visually-hidden">Thao tác</span></th></tr></thead>
           <tbody id="site-list"></tbody>
         </table>
       </div>

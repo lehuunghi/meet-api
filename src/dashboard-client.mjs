@@ -5,7 +5,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
   const form = byId("dialog-form");
   const state = { user: null, next: null, search: "", backupNext: null, backupSearch: "",
     sfuNext: null, sfuSearch: "", recorderNext: null, recorderSearch: "", today: "", tab: "websites" };
-  const date = value => value ? value.split("-").reverse().join("/") : "—";
+  let openWebsiteRow;
   const timestamp = value => value ? new Intl.DateTimeFormat("vi-VN", {
     dateStyle: "short", timeStyle: "short", timeZone: "Asia/Bangkok",
   }).format(new Date(value * 1000)) : "—";
@@ -23,7 +23,11 @@ export const dashboardScript = String.raw`(function startDashboard() {
       ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Yêu cầu chưa hoàn tất.");
+    if (!response.ok) {
+      const error = new Error(data.error || "Yêu cầu chưa hoàn tất.");
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
@@ -128,31 +132,151 @@ export const dashboardScript = String.raw`(function startDashboard() {
     state.today = result.today;
     state.next = result.next;
     const list = byId("site-list");
-    if (!append) list.replaceChildren();
+    if (!append) {
+      openWebsiteRow = undefined;
+      list.replaceChildren();
+    }
     for (const site of result.sites) {
       const status = site.expired ? ["Hết hạn", "off"] :
         !site.enabled ? ["Tạm dừng", "off"] :
         !site.connected ? ["Chờ kết nối", "warn"] : ["Đang hoạt động", "ok"];
-      const row = element("tr");
-      const operations = controls(action("Chi tiết", () => editSite(site.domain)));
-      const version = element("div", site.installed_version?.slice(0, 12) || "—");
-      if (site.requested_version) version.append(element("div", upgradeStatus(site.update_error), "hint"));
-      if (site.connected && result.release && site.installed_version !== result.release.version &&
-          (!site.requested_version || ["failed", "release"].includes(site.update_error))) {
-        operations.append(action(site.requested_version ? "Thử nâng cấp lại" : "Nâng cấp", async () => {
-          const update = await api(sitePath(site.domain) + "/update", "POST");
-          await showSites();
-          say("main-feedback", update.current ? "Website đã ở phiên bản mới nhất." : "Đã yêu cầu nâng cấp " + site.domain + ". VPS sẽ cập nhật khi không có buổi Live.", true);
-        }, "primary"));
-      }
-      row.append(cell("Tên miền", site.domain), cell("Đăng ký", date(site.registered_on)),
-        cell("Hết hạn", site.expires_on ? date(site.expires_on) : "Không giới hạn"),
-        cell("Trạng thái", element("span", status[0], "status " + status[1])),
-        cell("Phiên bản", version), cell("Thao tác", operations));
-      list.append(row);
+      list.append(...websiteRows(site, status));
     }
     byId("sites-empty").hidden = Boolean(list.children.length);
     byId("more-sites").hidden = !state.next;
+  }
+
+  function renderWebsiteVersion(target, { installed, requested, error }) {
+    target.replaceChildren(element("span", installed?.slice(0, 12) || "—", "version-id"));
+    if (requested) target.append(element("span", upgradeStatus(error), "version-state"));
+  }
+
+  function websiteRows(site, status) {
+    const row = element("tr", undefined, "website-row");
+    const extras = element("tr", undefined, "website-extras");
+    const panel = element("div", undefined, "website-quick");
+    const trigger = element("button", undefined, "website-toggle");
+    const chevron = element("span", undefined, "chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    trigger.append(chevron, element("span", site.domain));
+    trigger.type = "button";
+    trigger.setAttribute("aria-expanded", "false");
+    panel.id = "website-quick-" + site.domain;
+    trigger.setAttribute("aria-controls", panel.id);
+    extras.hidden = true;
+    const extraCell = cell("", panel);
+    extraCell.colSpan = 5;
+    extras.append(extraCell);
+    const version = element("div", undefined, "site-version");
+    renderWebsiteVersion(version, { installed: site.installed_version, requested: site.requested_version, error: site.update_error });
+
+    function close() {
+      trigger.setAttribute("aria-expanded", "false");
+      extras.hidden = true;
+      row.classList.remove("is-expanded");
+    }
+
+    trigger.addEventListener("click", async () => {
+      const wasOpen = openWebsiteRow?.trigger === trigger;
+      openWebsiteRow?.close();
+      openWebsiteRow = undefined;
+      if (wasOpen) return;
+      const entry = { trigger, close };
+      openWebsiteRow = entry;
+      row.classList.add("is-expanded");
+      trigger.setAttribute("aria-expanded", "true");
+      extras.hidden = false;
+      panel.replaceChildren(element("p", "Đang tải cấu hình…", "hint"));
+      panel.setAttribute("aria-busy", "true");
+      try {
+        const detail = await api(sitePath(site.domain));
+        if (openWebsiteRow === entry) {
+          renderWebsiteVersion(version, detail.version);
+          panel.replaceChildren(websiteQuickActions(detail, version));
+        }
+      } catch (error) {
+        if (openWebsiteRow === entry) panel.replaceChildren(element("p", error.message, "feedback"));
+      } finally {
+        if (openWebsiteRow === entry) panel.removeAttribute("aria-busy");
+      }
+    });
+
+    row.append(cell("Tên miền", trigger), cell("Trạng thái", element("span", status[0], "status " + status[1])),
+      cell("Phiên bản", version), cell("Sao lưu VPS gần nhất", timestamp(site.vps_backup_at)),
+      cell("Thao tác", action("Chi tiết", () => editSite(site.domain), "site-details")));
+    return [row, extras];
+  }
+
+  function websiteQuickActions(site, version) {
+    const quickForm = element("form", undefined, "quick-form");
+    const { domain, allocation } = site;
+    const sfu = field("Quay vòng SFU", "sfuRoundRobin", { type: "checkbox", checked: allocation.sfuRoundRobin });
+    const recorder = field("Quay vòng máy ghi cục bộ", "recorderRoundRobin", { type: "checkbox", checked: allocation.recorderRoundRobin });
+    const fields = element("fieldset", undefined, "quick-options");
+    const sfuInput = sfu.querySelector("input");
+    const recorderInput = recorder.querySelector("input");
+    fields.append(element("legend", "Quay vòng thiết bị", "visually-hidden"), sfu, recorder);
+    const save = element("button", "Lưu", "secondary");
+    save.type = "submit";
+    save.hidden = true;
+    const operations = controls(save);
+    const feedback = element("p", "", "feedback quick-feedback");
+    feedback.setAttribute("role", "status");
+    function report(message, ok) {
+      feedback.textContent = message;
+      feedback.dataset.ok = String(ok);
+    }
+    function refreshSave() {
+      save.hidden = sfuInput.checked === allocation.sfuRoundRobin && recorderInput.checked === allocation.recorderRoundRobin;
+    }
+    fields.addEventListener("change", () => {
+      report("");
+      refreshSave();
+    });
+    quickForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const next = { sfuRoundRobin: sfuInput.checked, recorderRoundRobin: recorderInput.checked };
+      const updated = await saveWebsiteRotation(site, next, fields, save, report);
+      if (updated) {
+        Object.assign(allocation, next);
+        refreshSave();
+        sfuInput.focus({ preventScroll: true });
+      }
+    });
+    const { installed, release, requested, error } = site.version;
+    if (site.connected && release && installed !== release.version && (!requested || ["failed", "release"].includes(error))) {
+      const upgrade = action(requested ? "Thử nâng cấp lại" : "Nâng cấp", async () => {
+        try {
+          const result = await api(sitePath(domain) + "/update", "POST");
+          renderWebsiteVersion(version, { installed: result.current ? result.version : installed, requested: !result.current });
+          report(result.current ? "Website đã ở phiên bản mới nhất." : "VPS sẽ cập nhật khi không có buổi Live.", true);
+          upgrade.hidden = true;
+          sfuInput.focus({ preventScroll: true });
+        } catch (error) {
+          report(error.message, false);
+        }
+      }, "primary");
+      operations.append(upgrade);
+    }
+    quickForm.append(fields, operations, feedback);
+    return quickForm;
+  }
+
+  async function saveWebsiteRotation(site, allocation, fields, save, report) {
+    fields.disabled = true;
+    save.disabled = true;
+    try {
+      await api(sitePath(site.domain), "PUT", { revision: site.revision, allocation });
+      site.revision += 1;
+      report("Đã lưu quay vòng cho " + site.domain + ".", true);
+      return true;
+    } catch (error) {
+      report(error.status === 409 ? "Cấu hình đã thay đổi. Đóng và mở lại dòng website trước khi lưu." : error.message, false);
+      return false;
+    } finally {
+      fields.disabled = false;
+      save.disabled = false;
+    }
   }
 
   function upgradeStatus(error) {
@@ -704,6 +828,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
 
   async function showTab(tab) {
     state.tab = tab;
+    byId("header-actions").open = false;
     for (const section of ["websites", "backups", "accounts", "settings"]) {
       byId(section).hidden = section !== tab;
       byId(section + "-tab").setAttribute("aria-current", section === tab ? "page" : "false");
@@ -719,6 +844,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
 
   async function signedIn(user) {
     state.user = user;
+    document.body.classList.toggle("dashboard-ready", !user.mustChange);
     byId("first-setup").hidden = true;
     byId("sign-in").hidden = true;
     byId("header-actions").hidden = false;
@@ -739,7 +865,10 @@ export const dashboardScript = String.raw`(function startDashboard() {
     });
   }
   bind("close-editor", closeEditor);
-  bind("password-button", password);
+  bind("password-button", () => {
+    byId("header-actions").open = false;
+    password();
+  });
   bind("logout", async () => { await api("/v1/admin/session/logout", "POST"); location.reload(); });
   bind("new-site", addSite);
   bind("publish-release", publishRelease);
