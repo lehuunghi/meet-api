@@ -17,6 +17,7 @@ const html = `<!doctype html>
     <a class="brand" href="/admin"><span aria-hidden="true"></span>Meet API</a>
     <nav id="nav" hidden aria-label="Quản trị">
       <button id="websites-tab" class="tab" type="button" aria-current="page">Website</button>
+      <button id="backups-tab" class="tab" type="button">Sao lưu</button>
       <button id="accounts-tab" class="tab" type="button" hidden>Tài khoản</button>
       <button id="settings-tab" class="tab" type="button">Cài đặt</button>
     </nav>
@@ -48,8 +49,8 @@ const html = `<!doctype html>
   </section>
   <section id="websites" hidden>
     <div class="section-head">
-      <div><h1>Website</h1><p>Quản lý quyền Live và sao lưu theo tên miền.</p></div>
-      <div class="actions"><button type="button" id="publish-release" hidden>Phiên bản website</button><button type="button" id="restore-button">Khôi phục cấu hình</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
+      <div><h1>Website</h1><p>Quản lý kết nối và quyền Live theo tên miền.</p></div>
+      <div class="actions"><button type="button" id="publish-release" hidden>Phiên bản website</button><button type="button" class="primary" id="new-site">Thêm website</button></div>
     </div>
     <div class="panel">
       <form id="search-form" class="toolbar">
@@ -58,12 +59,30 @@ const html = `<!doctype html>
       </form>
       <div class="table-wrap">
         <table>
-          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Phiên bản</th><th scope="col">Sao lưu VPS</th><th scope="col">Thao tác</th></tr></thead>
+          <thead><tr><th scope="col">Tên miền</th><th scope="col">Ngày đăng ký</th><th scope="col">Ngày hết hạn</th><th scope="col">Trạng thái</th><th scope="col">Phiên bản</th><th scope="col">Thao tác</th></tr></thead>
           <tbody id="site-list"></tbody>
         </table>
       </div>
       <p class="empty" id="sites-empty" hidden>Chưa có website phù hợp.</p>
       <div class="panel-end"><button type="button" id="more-sites" hidden>Tải thêm</button></div>
+    </div>
+  </section>
+  <section id="backups" hidden>
+    <div class="section-head">
+      <div><h1>Sao lưu</h1><p>Đặt lịch và quản lý bản sao của từng website.</p></div>
+      <button type="button" id="restore-button" hidden>Khôi phục cấu hình</button>
+    </div>
+    <p class="hint" id="backup-stores"></p>
+    <div class="panel">
+      <form id="backup-search" class="toolbar">
+        <label class="search-label">Tìm tên miền<input name="q" type="search"></label>
+        <button type="submit">Tìm</button>
+      </form>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Tên miền</th><th scope="col">Lịch sao lưu (UTC+7)</th><th scope="col">Sao lưu VPS gần nhất</th><th scope="col">Thao tác</th></tr></thead>
+        <tbody id="backup-site-list"></tbody>
+      </table></div>
+      <div class="panel-end"><button type="button" id="more-backups" hidden>Tải thêm</button></div>
     </div>
   </section>
   <section id="accounts" hidden>
@@ -80,16 +99,29 @@ const html = `<!doctype html>
     <div class="section-head">
       <div><h1>Cài đặt</h1><p>Quản lý cấu hình Live và máy ghi theo website.</p></div>
     </div>
-    <div class="section-head">
-      <div><h2>Cloudflare SFU</h2><p>Chọn website để quản lý ứng dụng Live và phân bổ phiên.</p></div>
-      <button type="button" id="pick-sfu-site">Chọn website</button>
-    </div>
+    <section id="sfu-settings" hidden>
+      <div class="section-head">
+        <div><h2>Cloudflare SFU</h2><p>Khai báo ứng dụng, kiểm tra kết nối và cấp theo website.</p></div>
+        <button type="button" class="primary" id="new-sfu">Thêm Cloudflare SFU</button>
+      </div>
+      <div class="panel">
+        <form id="sfu-search" class="toolbar">
+          <label class="search-label">Tìm SFU hoặc website<input name="q" type="search"></label>
+          <button type="submit">Tìm</button>
+        </form>
+        <div class="table-wrap"><table>
+          <thead><tr><th scope="col">Ứng dụng</th><th scope="col">Website</th><th scope="col">Kết nối</th><th scope="col">Lớp</th><th scope="col">GB/tháng</th><th scope="col">Thao tác</th></tr></thead>
+          <tbody id="sfu-list"></tbody>
+        </table></div>
+        <div class="panel-end"><button type="button" id="more-sfus" hidden>Tải thêm</button></div>
+      </div>
+    </section>
     <div class="section-head">
       <div><h2>Máy ghi</h2><p>Khai báo máy ghi và chọn các website được cấp.</p></div>
       <div class="actions"><button type="button" id="recorder-guide">Hướng dẫn cài đặt</button><button type="button" class="primary" id="new-recorder" hidden>Thêm máy ghi</button></div>
     </div>
     <div class="panel table-wrap"><table>
-      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Website được cấp</th><th scope="col">Thao tác</th></tr></thead>
+      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Website được cấp</th><th scope="col">Kết nối</th><th scope="col">Lớp ghi</th><th scope="col">Thao tác</th></tr></thead>
       <tbody id="recorder-list"></tbody>
     </table></div>
   </section>

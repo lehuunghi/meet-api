@@ -21,6 +21,51 @@ export function isBackupBucket(env, name) {
   return name === env.BACKUP_BUCKET_NAME || name === env.BACKUP_SECONDARY_BUCKET_NAME;
 }
 
+export async function backupSchedule(env, site) {
+  return (await env.DB.prepare(`SELECT time_local AS time, weekday, config_enabled AS config, vps_enabled AS vps, last_slot AS lastSlot
+    FROM backup_schedules WHERE site_id = ?`).bind(site.id).first()) ?? null;
+}
+
+export async function manageBackupSchedule(request, env, site) {
+  if (request.method === "GET") return json({ schedule: await backupSchedule(env, site),
+    stores: backupStores(env).map(({ id, name }) => ({ id, name: name ?? null })) });
+  if (request.method !== "PUT") return error(405, "Thao tác không hợp lệ.");
+  const { time, weekday, config, vps } = await jsonBody(request, 1024);
+  if (typeof time !== "string" || !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(time) ||
+      (weekday !== null && (!Number.isInteger(weekday) || weekday < 0 || weekday > 6)) ||
+      typeof config !== "boolean" || typeof vps !== "boolean") return error(400, "Lịch sao lưu chưa hợp lệ.");
+  await env.DB.prepare(`INSERT INTO backup_schedules (site_id, time_local, weekday, config_enabled, vps_enabled)
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT(site_id) DO UPDATE SET time_local = excluded.time_local, weekday = excluded.weekday,
+    config_enabled = excluded.config_enabled, vps_enabled = excluded.vps_enabled`).bind(site.id, time, weekday, Number(config), Number(vps)).run();
+  return json({ schedule: await backupSchedule(env, site) });
+}
+
+export async function scheduledSiteBackups(env, date = new Date()) {
+  if (!env.BACKUPS) return;
+  const local = new Date(date.getTime() + 7 * 3600000);
+  const time = local.toISOString().slice(11, 16);
+  const day = local.toISOString().slice(0, 10);
+  const weekday = local.getUTCDay();
+  const { results } = await env.DB.prepare(`SELECT s.*, b.config_enabled, b.vps_enabled FROM backup_schedules b
+    JOIN sites s ON s.id = b.site_id WHERE b.time_local <= ? AND (b.weekday IS NULL OR b.weekday = ?)
+    AND (b.last_slot IS NULL OR b.last_slot <> ?) AND (b.config_enabled OR b.vps_enabled)
+    AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = s.id) ORDER BY b.last_slot, s.id LIMIT 8`)
+    .bind(time, weekday, day).all();
+  for (const site of results) {
+    try {
+      if (site.config_enabled) {
+        const result = await saveConfigBackup(env, site);
+        if (!result || (env.BACKUPS_SECONDARY && !result.mirrored)) continue;
+      }
+      await env.DB.batch([
+        env.DB.prepare("UPDATE backup_schedules SET last_slot = ? WHERE site_id = ?").bind(day, site.id),
+        ...(site.vps_enabled ? [env.DB.prepare(`UPDATE sites SET backup_requested_at = MAX(COALESCE(backup_requested_at, 0), ?)
+          WHERE id = ? AND credential_hash IS NOT NULL`).bind(now(), site.id)] : []),
+      ]);
+    } catch { console.error("Could not run scheduled Meet backup"); }
+  }
+}
+
 function readStore(request, env) {
   const selected = new URL(request.url).searchParams.get("store") ?? "primary";
   return backupStores(env).find(store => store.id === selected)?.bucket;
@@ -45,7 +90,7 @@ export async function siteSnapshot(site, env) {
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const config = await unseal(site.sealed_config, site.id, key);
   delete config.setup;
-  config.recording = await resolveRecording(env, site, config.recording, await assignedRecorders(env, site));
+  config.recording = await resolveRecording(env, site, config.recording, await assignedRecorders(env, site), false);
   const saved = { ...site, sealed_config: await seal(config, site.id, key) };
   return { version: 1, domain: site.domain, snapshot: await seal(saved, "backup:" + site.domain, key) };
 }
@@ -179,8 +224,19 @@ export async function adminBackups(request, env, site, tail) {
     return error(400, "Chọn bản sao cấu hình hoặc kết nối VPS trước.");
   }
   const [kind, name] = tail;
-  if (tail.length !== 2 || request.method !== "GET" || !["config", "vps"].includes(kind) || !validName.test(name)) {
+  if (tail.length !== 2 || !["GET", "DELETE"].includes(request.method) || !["config", "vps"].includes(kind) || !validName.test(name) ||
+      (kind === "config") !== name.endsWith(".json")) {
     return error(404, "Không tìm thấy bản sao lưu.");
+  }
+  if (request.method === "DELETE") {
+    const { confirmName } = await jsonBody(request, 512);
+    if (confirmName !== name) return error(400, "Xác nhận đúng bản cần xóa.");
+    const key = keyFor(site, kind, name);
+    if (kind === "vps" && await env.DB.prepare("SELECT 1 FROM backup_uploads WHERE object_key = ? AND completed_at IS NULL").bind(key).first()) {
+      return error(409, "Bản sao đang được tải lên. Hãy thử lại sau.");
+    }
+    await bucket.delete(key);
+    return json({ deleted: true });
   }
   const object = await bucket.get(keyFor(site, kind, name));
   if (!object) return error(404, "Không tìm thấy bản sao lưu.");
@@ -281,6 +337,7 @@ export async function scheduledBackups(env) {
   }
   const due = await env.DB.prepare(`SELECT * FROM sites
     WHERE (config_backup_day IS NULL OR config_backup_day < ?)
+      AND NOT EXISTS (SELECT 1 FROM backup_schedules WHERE site_id = sites.id)
       AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = sites.id)
     ORDER BY config_backup_day, id LIMIT 16`).bind(localDate()).all();
   for (const site of due.results) {

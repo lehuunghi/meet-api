@@ -15,6 +15,6 @@
     { "binding": "BACKUPS", "bucket_name": "meet-api-backups" },
     { "binding": "BACKUPS_SECONDARY", "bucket_name": "meet-api-backups-secondary" }
   ],
-  "triggers": { "crons": ["*/30 * * * *"] },
+  "triggers": { "crons": ["*/5 * * * *"] },
   "vars": { "BACKUP_BUCKET_NAME": "meet-api-backups", "BACKUP_SECONDARY_BUCKET_NAME": "meet-api-backups-secondary" }
 }

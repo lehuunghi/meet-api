@@ -20,7 +20,7 @@ binding = "BACKUPS_SECONDARY"
 bucket_name = "meet-api-backups-secondary"
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
 BACKUP_BUCKET_NAME = "meet-api-backups"

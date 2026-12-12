@@ -2,9 +2,10 @@ import { credentialPattern, equal, hash, installationSecret, normalizeDomain, ra
 import { bearer, error, json, jsonBody, limitedBody } from "./http.mjs";
 import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
-import { adminBackups, deleteSite, deletingSite, isBackupBucket, restoreStoredConfig, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
+import { adminBackups, backupSchedule, backupStores, deleteSite, deletingSite, isBackupBucket, manageBackupSchedule, restoreStoredConfig, scheduledBackups, scheduledSiteBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
 import { serveDashboard } from "./dashboard.mjs";
-import { assignedRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
+import { assignedRecorders, checkDueRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
+import { checkDueSFUs, manageSFUs, readSiteMetrics, sfuPool } from "./sfu-registry.mjs";
 import { defaultBackup, defaultRecording, publicRecording, readBackup, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
 
 const challengePath = "/.well-known/meet-api-enrollment";
@@ -26,11 +27,15 @@ async function saveSetupCode(env, site, config, key) {
   return updated.meta.changes === 1;
 }
 
-async function admin(request, env, path) {
+async function admin(request, env, path, outbound) {
   const person = await adminIdentity(request, env);
   if (!person) return error(403, "Cần đăng nhập quản trị.");
   if (path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/")) {
-    return manageRecorders(request, env, path, person);
+    return manageRecorders(request, env, path, person, outbound);
+  }
+  if (path === "/v1/admin/sfus" || path.startsWith("/v1/admin/sfus/")) return manageSFUs(request, env, path, person, outbound);
+  if (path === "/v1/admin/backup-stores" && request.method === "GET") {
+    return json({ stores: backupStores(env).map(({ id, name }) => ({ id, name: name ?? null })) });
   }
   if (path === "/v1/admin/release") {
     if (request.method === "GET") return json({ release: await latestRelease(env) ?? null });
@@ -55,7 +60,9 @@ async function admin(request, env, path) {
     const after = normalizeDomain(url.searchParams.get("after"));
     const search = (url.searchParams.get("q") ?? "").trim().toLowerCase().slice(0, 253);
     const { results } = await env.DB.prepare(`SELECT domain, app_id, enabled, registered_on, expires_on, installed_version,
-      requested_version, update_error, credential_hash IS NOT NULL AS connected, config_backup_day, vps_backup_at FROM sites
+      requested_version, update_error, credential_hash IS NOT NULL AS connected, config_backup_day, vps_backup_at,
+      b.time_local AS backup_time, b.weekday AS backup_weekday, b.config_enabled AS backup_config, b.vps_enabled AS backup_vps
+      FROM sites LEFT JOIN backup_schedules b ON b.site_id = sites.id
       WHERE domain > ? AND instr(domain, ?) > 0 ORDER BY domain LIMIT 101`).bind(after, search).all();
     return json({ sites: results.slice(0, 100).map(site => ({ ...site, expired: expired(site) })),
       next: results.length > 100 ? results[99].domain : null, today: localDate(), release: await latestRelease(env) ?? null });
@@ -70,6 +77,11 @@ async function admin(request, env, path) {
   }
   if (site && request.method !== "GET" && await deletingSite(env, site)) {
     return error(409, "Website đang được xóa.");
+  }
+  if (path === "/v1/admin/sites/" + domain + "/backup-schedule") {
+    if (!site) return error(404, "Không tìm thấy website.");
+    if (request.method !== "GET" && person.role !== "admin") return error(403, "Chỉ quản trị viên có thể đặt lịch sao lưu.");
+    return manageBackupSchedule(request, env, site);
   }
   if (path === "/v1/admin/sites/" + domain + "/rename" && request.method === "POST") {
     if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể đổi tên miền.");
@@ -120,6 +132,7 @@ async function admin(request, env, path) {
   const backupPrefix = "/v1/admin/sites/" + domain + "/backups";
   if (path === backupPrefix || path.startsWith(backupPrefix + "/")) {
     if (!site) return error(404, "Không tìm thấy website.");
+    if (request.method === "DELETE" && person.role !== "admin") return error(403, "Chỉ quản trị viên có thể xóa bản sao lưu.");
     const tail = path === backupPrefix ? [] : path.slice(backupPrefix.length + 1).split("/");
     if (request.method === "POST" && tail.length === 3 && tail[0] === "config" && tail[2] === "restore") {
       if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể phục hồi cấu hình.");
@@ -297,7 +310,7 @@ async function sfu(request, match, site, env, outbound) {
   if (!site.enabled) return error(403, "Live disabled");
   if (!sfuAllowed(request.method, session, operation)) return error(405, "Method not allowed");
   const config = await unseal(site.sealed_config, site.id, await installationSecret(env, "SITE_CONFIG_KEY"));
-  const provider = siteSFUs(site, config).find(entry => entry.appId === app);
+  const provider = (await sfuPool(env, site, config)).find(entry => entry.appId === app);
   if (!provider) return error(403, "SFU application belongs to a different website");
   if (session === "new" && !provider.enabled) return error(403, "SFU is disabled for new sessions");
   const headers = { Authorization: "Bearer " + provider.appSecret, "Content-Type": "application/json" };
@@ -325,8 +338,9 @@ export async function handle(request, env, outbound = fetch) {
       await env.DB.prepare("SELECT id, sfu_app_ids FROM sites LIMIT 1").first();
       return json({ status: "ok" });
     }
-    if (path === "/v1/admin/release" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/") ||
-        path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/")) return await admin(request, env, path);
+    if (path === "/v1/admin/release" || path === "/v1/admin/backup-stores" || path === "/v1/admin/sites" || path.startsWith("/v1/admin/sites/") ||
+        path === "/v1/admin/recorders" || path.startsWith("/v1/admin/recorders/") ||
+        path === "/v1/admin/sfus" || path.startsWith("/v1/admin/sfus/")) return await admin(request, env, path, outbound);
     if (path === "/v1/admin/setup" || path.startsWith("/v1/admin/session/") ||
         path === "/v1/admin/accounts" || path.startsWith("/v1/admin/accounts/")) {
       return await accounts(request, env, path);
@@ -335,14 +349,16 @@ export async function handle(request, env, outbound = fetch) {
     const match = sessionPath.exec(path);
     const isConfig = path === "/v1/config" && ["GET", "POST"].includes(request.method);
     const isHeartbeat = path === "/v1/client-status" && request.method === "POST";
+    const isMetrics = path === "/v1/sfu-metrics" && request.method === "POST";
     const isBackup = path === "/v1/site-backups" || path.startsWith("/v1/site-backups/");
-    if (!(match || isConfig || isBackup || isHeartbeat)) return error(404, "Not found");
+    if (!(match || isConfig || isBackup || isHeartbeat || isMetrics)) return error(404, "Not found");
     const token = bearer(request);
     const id = request.headers.get("X-Meet-Site") ?? "";
     if (!token || !/^[a-f0-9]{32}$/.test(id)) return error(401, "Website authentication required");
     const site = await getSite(env, "id", id);
     if (!site || !equal(site.credential_hash, await hash(token))) return error(401, "Website authentication failed");
     if (match) return await sfu(request, match, site, env, outbound);
+    if (isMetrics) return await readSiteMetrics(request, env, site);
     if (isBackup) return await uploadBackup(request, env, site, path.split("/").slice(3));
     if (isHeartbeat) {
       const { version, updateError } = await jsonBody(request, 1024);
@@ -369,15 +385,16 @@ export async function handle(request, env, outbound = fetch) {
       return json({ verified: true });
     }
     const local = request.headers.get("X-Meet-Config") === "local-v1";
-    const sfus = siteSFUs(site, config).map(({ appId, appSecret, weight, enabled }) =>
-      local ? { appId, appSecret, weight, enabled } : { appId, weight, enabled });
+    const sfus = (await sfuPool(env, site, config)).map(({ appId, appSecret, weight, enabled, monthlyLimitGB, maxRooms }) =>
+      local ? { appId, appSecret, weight, enabled, monthlyLimitGB, maxRooms } : { appId, weight, enabled });
     const latest = site.requested_version ? await latestRelease(env) : null;
     const live = !!site.enabled && !expired(site);
     const settings = { id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
-      liveEnabled: live && sfus.some(entry => entry.enabled), revision: site.revision,
+      liveEnabled: live && siteSFUs(site, config).some(entry => entry.enabled), revision: site.revision,
       appId: site.app_id, sfus, expiresOn: site.expires_on,
       recording: await resolveRecording(env, site, config.recording, await assignedRecorders(env, site)),
-      backup: config.backup ?? defaultBackup, backupRequestedAt: site.backup_requested_at,
+      backup: (await backupSchedule(env, site)) ? { automatic: false, intervalHours: 24 } : config.backup ?? defaultBackup,
+      backupRequestedAt: site.backup_requested_at,
       update: latest?.version === site.requested_version ? latest : null };
     if (!local) return json(settings);
     const body = JSON.stringify(settings);
@@ -395,5 +412,8 @@ export async function handle(request, env, outbound = fetch) {
 
 export default {
   fetch(request, env) { return handle(request, env); },
-  async scheduled(_event, env) { await Promise.all([scheduledBackups(env), sweepAccounts(env)]); },
+  async scheduled(event, env) {
+    await Promise.all([scheduledSiteBackups(env, new Date(event.scheduledTime)), checkDueSFUs(env), checkDueRecorders(env)]);
+    if (new Date(event.scheduledTime).getUTCMinutes() % 30 === 0) await Promise.all([scheduledBackups(env), sweepAccounts(env)]);
+  },
 };

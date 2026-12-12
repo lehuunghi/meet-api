@@ -51,7 +51,9 @@ Trong **Website → Thêm website**, nhập tên miền, ngày đăng ký và ng
 
 Giữ cấu hình có khóa trong tệp chỉ chủ đọc được. Có thể gửi tệp bằng `curl --json @site.json` cùng header xác thực tại máy quản trị. API chỉ gửi lại ID, tên miền và App ID. `GET` cùng đường dẫn cho biết website đã đăng ký kết nối hay chưa và phiên bản cấu hình.
 
-Vào **Cài đặt → Cloudflare SFU → Chọn website** để thêm tối đa 12 ứng dụng, đặt trọng số và chọn ứng dụng nhận phiên mới. App ID thuộc riêng một website. Lõi mới dùng danh sách để phân bổ buổi, lõi cũ tiếp tục nhận ứng dụng chính ở dòng đầu. [Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/)
+Vào **Cài đặt → Cloudflare SFU → Thêm Cloudflare SFU**, điền App ID và App Secret rồi chọn website hoặc để trống để lưu trong danh sách. Một website có tối đa 12 SFU, mỗi ứng dụng cấp cho một website. Muốn chuyển ứng dụng sang website khác, gỡ khỏi website cũ và thay App Secret trên Cloudflare. Meet API kiểm tra kết nối mỗi 24 giờ, dừng phân lớp mới khi mất kết nối và tự dùng lại khi kiểm tra thành công. Chọn **Kiểm tra** để chạy ngay. [Cloudflare Realtime SFU](https://developers.cloudflare.com/realtime/sfu/api/)
+
+Meet API Client v0.5.2 áp dụng giới hạn lớp đồng thời và báo cáo số liệu lên Meet API. Mốc 85% của hạn mức GB/tháng dùng số liệu WebRTC ước tính để dừng phân lớp mới. Lớp đã cấp SFU giữ kết nối hiện tại. Hóa đơn Cloudflare dùng số liệu của nhà cung cấp.
 
 ### Quản trị website và người dùng
 
@@ -79,13 +81,13 @@ Tài khoản **Quản trị viên** được tạo, khóa và đặt lại mật
 
 Đăng ký website với dịch vụ máy ghi tương ứng. Với [Worker ghi hình của Meet Server](https://github.com/lehuunghi/meet-server/blob/main/runtime/cloud-recorder/wrangler.jsonc), tạo token 64 ký tự hex theo giao thức của máy ghi với site ID do Meet API cấp và origin HTTPS của website. Có thể tạo site với `mode: none` để lấy ID trước, rồi cập nhật máy ghi. Chế độ `cluster` dùng cụm máy ghi đăng ký ở lõi website theo quy trình upstream. Bộ cài Ubuntu cung cấp website và kết nối, còn máy ghi là dịch vụ tùy chọn triển khai riêng. Khóa SFU được giữ trên Worker, còn khóa R2 riêng của website được cấp cho chính máy chủ website để phục vụ bản ghi.
 
-Trong **Cài đặt → Thêm máy ghi**, nhập địa chỉ HTTPS của Worker ghi hình và tạo hoặc dán `RECORDER_SECRET` gồm 64 ký tự hex. Đặt cùng mã trên Worker ghi hình, lưu rồi bấm **Phân phối website** để chọn nơi được cấp. Dùng **Hướng dẫn cài đặt** để xem luồng Windows và Ubuntu cho cụm máy ghi. Để dùng chung đúng hostname của Meet API, tạo Worker Routes riêng cho `/request` và `/capacity` đến Worker ghi hình. Mỗi máy ghi bổ sung cần origin HTTPS riêng. [Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+Trong **Cài đặt → Thêm máy ghi**, nhập địa chỉ HTTPS của Worker ghi hình và tạo hoặc dán `RECORDER_SECRET` gồm 64 ký tự hex. Đặt cùng mã trên Worker ghi hình, lưu rồi bấm **Phân phối website** để chọn nơi được cấp. Dùng **Hướng dẫn cài đặt** để xem luồng Windows và Ubuntu cho cụm máy ghi. Để dùng chung đúng hostname của Meet API, tạo Worker Routes riêng cho `/request` và `/capacity` đến Worker ghi hình. Mỗi máy ghi bổ sung cần origin HTTPS riêng. [Cloudflare Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) Dùng **Kiểm tra** để xem kết nối và số lớp đang ghi. Mục **Giới hạn** ghi mức lớp đồng thời qua API `/capacity` của Worker ghi hình. Meet API kiểm tra lại mỗi 24 giờ và dừng cấp lượt mới cho máy ghi mất kết nối.
 
 Ở chế độ **Cloudflare**, có thể thêm tối đa 8 địa chỉ máy ghi. Mỗi buổi được gán một địa chỉ trong danh sách. Hãy kết thúc các tác vụ ghi đang chạy trước khi gỡ hoặc đổi token máy ghi.
 
 ## Phát hành một đường dẫn cài đặt
 
-Đối với VPS aaPanel, dùng [Meet API Client](https://github.com/lehuunghi/meet-api-client). Sau khi VPS kết nối, cấp **Mã website** trong phần **Kết nối website** rồi mở `/setup` để tạo trường và tài khoản quản trị. Mã khởi tạo dùng một lần và hết hạn sau 24 giờ. Các ứng dụng Live được cấp trong **Cài đặt → Cloudflare SFU → Chọn website**. Mở **Chi tiết** website để chọn chế độ ghi, kho video và lịch sao lưu.
+Đối với VPS aaPanel, dùng [Meet API Client](https://github.com/lehuunghi/meet-api-client). Sau khi VPS kết nối, cấp **Mã website** trong phần **Kết nối website** rồi mở `/setup` để tạo trường và tài khoản quản trị. Mã khởi tạo dùng một lần và hết hạn sau 24 giờ. Mở **Cài đặt → Cloudflare SFU** để cấp ứng dụng Live. Mở **Chi tiết** website để chọn chế độ ghi và kho video. Lịch và kho sao lưu nằm trong mục **Sao lưu**.
 
 Phần dưới mô tả bộ cài Ubuntu độc lập trước đây.
 
@@ -115,7 +117,7 @@ Nhập tên miền ở bước cuối. Cần trỏ DNS về VPS và cho phép HT
 
 ## Sao lưu và chuyển Worker
 
-Trong **Website → Sao lưu**, chọn **Sao lưu cấu hình** để ghi ngay vào R2, hoặc **Yêu cầu sao lưu VPS** để gửi yêu cầu cho máy khách. Worker tạo bản sao cấu hình hằng ngày theo tên miền. Với Meet API Client, bật hoặc tắt sao lưu tự động và đặt chu kỳ theo giờ trong **Chi tiết → Sao lưu R2**. VPS kiểm tra chính sách và yêu cầu mới mỗi 5 phút.
+Mở **Sao lưu → Đặt lịch** ở website cần cấu hình. Chọn giờ Việt Nam, lặp hằng ngày hoặc một ngày trong tuần, và loại bản sao cần tạo. Meet API kiểm tra lịch mỗi 5 phút. VPS nhận yêu cầu qua lần đồng bộ gần nhất rồi chạy theo dịch vụ sao lưu đã cài. Dùng **Xem bản sao** để sao lưu ngay, tải, phục hồi cấu hình hoặc xóa từng bản trong kho đang chọn. Xóa ở một kho không xóa bản còn lại.
 
 Kho `BACKUPS` tách bản sao theo ID từng website. **Cấu hình Meet** chứa dữ liệu đủ khôi phục kết nối Worker. **Dữ liệu VPS** chứa bản dump MariaDB và cấu hình ứng dụng, được mã hóa bằng `age` trước khi tải lên. Chọn kho R2 video riêng trong chi tiết website. Lưu khóa giải mã tại `/etc/meet-site/backup-identity.age` ở nơi quản trị kiểm soát ngoài VPS. Kho R2 giữ bản sao cho đến khi chính sách lưu giữ của bạn xử lý.
 

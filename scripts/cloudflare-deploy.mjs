@@ -85,7 +85,7 @@ const config = {
   d1_databases: [{ binding: "DB", database_name: dbName, database_id: database.uuid, migrations_dir: "migrations" }],
   r2_buckets: [{ binding: "BACKUPS", bucket_name: bucket }, { binding: "BACKUPS_SECONDARY", bucket_name: secondary }],
   vars: { BACKUP_BUCKET_NAME: bucket, BACKUP_SECONDARY_BUCKET_NAME: secondary },
-  triggers: { crons: ["*/30 * * * *"] },
+  triggers: { crons: ["*/5 * * * *"] },
 };
 writeFileSync("wrangler.generated.json", JSON.stringify(config, null, 2) + "\n");
 writeFileSync(join(env.RUNNER_TEMP, "meet-worker-secrets.json"), JSON.stringify(secrets), { mode: 0o600 });

@@ -7,6 +7,8 @@ import { Script } from "node:vm";
 import { handle } from "../src/worker.mjs";
 import { hash } from "../src/security.mjs";
 import { expired, localDate } from "../src/dates.mjs";
+import { checkDueSFUs } from "../src/sfu-registry.mjs";
+import { scheduledSiteBackups } from "../src/backups.mjs";
 
 const token = "a".repeat(64);
 const other = "b".repeat(64);
@@ -38,7 +40,7 @@ test("only authenticated local clients receive their own media credentials and c
 
 function createTestWorker() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql"]) {
+  for (const name of ["0001_sites.sql", "0002_management.sql", "0003_site_resources.sql", "0004_recorder_registry.sql", "0005_operations.sql"]) {
     sqlite.exec(readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8"));
   }
   const DB = { prepare(sql) {
@@ -55,6 +57,7 @@ function createTestWorker() {
   let proof = "";
   let proofStatus = 200;
   let sfuRedirect = false;
+  let sfuStatus = 200;
   const calls = [];
   const outbound = async (url, options) => {
     calls.push({ url, options });
@@ -62,8 +65,14 @@ function createTestWorker() {
     if (url.startsWith("https://school1.edu.vn/") || url.startsWith("https://school2.edu.vn/")) {
       return new Response(proof, { status: proofStatus });
     }
+    if (url === "https://node.example.org/capacity") {
+      assert.equal(options.headers.Authorization, "Bearer " + token);
+      return sfuStatus === 200 ? Response.json({ active: 2, limit: JSON.parse(options.body).limit ?? 4 }) :
+        Response.json({}, { status: sfuStatus });
+    }
     assert.ok(url.startsWith("https://rtc.live.cloudflare.com/v1/apps/"));
     assert.equal(options.headers.Authorization, "Bearer " + providerSecret);
+    if (sfuStatus !== 200) return Response.json({}, { status: sfuStatus });
     if (sfuRedirect) return Response.redirect("https://other.example.org");
     return Response.json({ sessionId: "session1" });
   };
@@ -78,6 +87,7 @@ function createTestWorker() {
   const enroll = (domain, credential) => call("/v1/enroll", "POST", "", { domain, credential });
   return { sqlite, env, calls, call, admin, enroll,
     setProof(value, status = 200) { proof = value; proofStatus = status; },
+    setSFUStatus(status) { sfuStatus = status; },
     redirectSFU() { sfuRedirect = true; },
   };
 }
@@ -472,6 +482,86 @@ test("R2 mirrors new archives using the ETags returned by each bucket and can do
   assert.deepEqual(new Uint8Array(await archive.arrayBuffer()), new Uint8Array([1, 2, 3]));
 });
 
+test("SFU registry assigns an application to one website, drains it after a failed check, and reports usage", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const registry = "/v1/admin/sfus/alpha";
+  const current = "school1.edu.vn";
+  const next = "school2.edu.vn";
+  await worker.admin(current, {});
+  await worker.admin(next, {});
+  const save = (domain, appSecret = "") => worker.call(registry, "PUT", adminToken, {
+    name: "Live chính", domain, appSecret, weight: 2, maxRooms: 4, monthlyLimitGB: 120, enabled: true,
+  });
+  assert.equal((await save("", providerSecret)).status, 200);
+  assert.equal((await save(current)).status, 200);
+  assert.equal((await save(next)).status, 409);
+  worker.setProof(await hash(token));
+  const { id } = await (await worker.enroll(current, token)).json();
+  const config = async () => (await worker.call("/v1/config", "GET", token, undefined, id, { "X-Meet-Config": "local-v1" })).json();
+  assert.deepEqual((await config()).sfus[0], { appId: "alpha", appSecret: providerSecret, weight: 2,
+    enabled: true, monthlyLimitGB: 120, maxRooms: 4 });
+  const result = await worker.call("/v1/sfu-metrics", "POST", token, {
+    month: new Date().toISOString().slice(0, 7), usage: { alpha: 3e9, "invalid id": 100 }, active: { alpha: 2 },
+  }, id);
+  assert.equal(result.status, 400);
+  assert.equal((await worker.call("/v1/sfu-metrics", "POST", token, {
+    month: new Date().toISOString().slice(0, 7), usage: { alpha: 3e9, external: 100 }, active: { alpha: 2 },
+  }, id)).status, 200);
+  worker.setSFUStatus(403);
+  assert.equal((await (await worker.call(registry + "/check", "POST", adminToken, {})).json()).state, "offline");
+  assert.equal((await config()).sfus[0].enabled, false);
+  let checks = 0;
+  const probe = async () => { checks++; return Response.json({ sessionId: "sample" }); };
+  await checkDueSFUs(worker.env, probe);
+  assert.equal(checks, 0);
+  worker.sqlite.exec("UPDATE resource_checks SET checked_at = checked_at - 86401");
+  await checkDueSFUs(worker.env, probe);
+  assert.equal(checks, 1);
+  assert.equal((await config()).sfus[0].enabled, true);
+  const inventory = await (await worker.call("/v1/admin/sfus", "GET", adminToken)).json();
+  assert.equal(inventory.items[0].usedBytes, 3e9);
+  assert.equal(inventory.items[0].activeRooms, 2);
+  assert.ok(!JSON.stringify(inventory).includes(providerSecret));
+  assert.equal((await worker.call(registry, "DELETE", adminToken)).status, 409);
+  assert.equal((await save("")).status, 409);
+  await worker.admin(current, { enabled: false });
+  assert.equal((await save("")).status, 200);
+  assert.equal((await config()).sfus.length, 0);
+  assert.equal((await save(next)).status, 409);
+  assert.equal((await save(next, "rotated-key")).status, 200);
+});
+
+test("backup schedule runs once on the chosen day and deletion is scoped to the selected bucket", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  worker.env.BACKUPS = testR2();
+  worker.env.BACKUPS_SECONDARY = testR2();
+  const domain = "school1.edu.vn";
+  const site = "/v1/admin/sites/" + domain;
+  const path = site + "/backups";
+  await worker.admin(domain, {});
+  worker.setProof(await hash(token));
+  const { id } = await (await worker.enroll(domain, token)).json();
+  assert.equal((await worker.call(site + "/backup-schedule", "PUT", adminToken,
+    { time: "02:30", weekday: 1, config: true, vps: true })).status, 200);
+  await scheduledSiteBackups(worker.env, new Date("2026-12-13T19:29:00Z"));
+  assert.deepEqual((await (await worker.call(path, "GET", adminToken)).json()).items, []);
+  for (const at of ["2026-12-13T19:30:00Z", "2026-12-13T19:35:00Z", "2026-12-14T19:35:00Z"]) {
+    await scheduledSiteBackups(worker.env, new Date(at));
+  }
+  const { items } = await (await worker.call(path, "GET", adminToken)).json();
+  assert.equal(items.length, 1);
+  const config = await (await worker.call("/v1/config", "GET", token, undefined, id)).json();
+  assert.equal(config.backup.automatic, false);
+  assert.ok(config.backupRequestedAt > 0);
+  const copy = path + "/config/" + items[0].name;
+  assert.equal((await worker.call(copy + "?store=secondary", "DELETE", adminToken, { confirmName: "incorrect" })).status, 400);
+  assert.equal((await worker.call(copy + "?store=secondary", "DELETE", adminToken, { confirmName: items[0].name })).status, 200);
+  assert.equal((await worker.call(copy + "?store=secondary", "GET", adminToken)).status, 404);
+  assert.equal((await worker.call(copy, "GET", adminToken)).status, 200);
+});
+
 test("recorder distribution applies only to the selected websites and guards against stale edits", async t => {
   const worker = createTestWorker();
   t.after(() => worker.sqlite.close());
@@ -496,6 +586,34 @@ test("recorder distribution applies only to the selected websites and guards aga
   await worker.admin("school1.edu.vn", { enabled: false });
   assert.equal((await request(await view("school1.edu.vn"), false)).error, null);
   assert.deepEqual((await view("school1.edu.vn")).recorderIds, [first.id]);
+});
+
+test("recorder capacity and failed connections stop new recording assignments while preserving the node", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const root = "/v1/admin/recorders";
+  const { id: nodeId } = await (await worker.call(root, "POST", adminToken, {
+    name: "Máy ghi", origin: "https://node.example.org", secret: token,
+  })).json();
+  const domain = "school1.edu.vn";
+  const storage = { account: "0".repeat(32), bucket: "school-video", access: "r2-access", secret: "r2-secret" };
+  await worker.admin(domain, { recording: { mode: "cloudflare", storage }, recorderIds: [nodeId] });
+  worker.setProof(await hash(other));
+  const { id } = await (await worker.enroll(domain, other)).json();
+  const read = async () => (await (await worker.call("/v1/config", "GET", other, undefined, id)).json()).recording;
+  const check = async (body = {}) => (await worker.call(root + "/" + nodeId + "/check", "POST", adminToken, body)).json();
+  assert.equal((await check()).capacity, 4);
+  assert.equal((await read()).recorders.length, 1);
+  assert.equal((await check({ limit: 0 })).capacity, 0);
+  assert.deepEqual((await read()).recorders, []);
+  assert.equal((await read()).retiredRecorders[0].origin, "https://node.example.org");
+  await check({ limit: 5 });
+  worker.setSFUStatus(403);
+  assert.equal((await check()).state, "offline");
+  assert.equal((await read()).recorders.length, 0);
+  worker.setSFUStatus(200);
+  assert.equal((await check()).state, "online");
+  assert.equal((await read()).recorders.length, 1);
 });
 
 test("recorder credentials follow a renamed site and R2 config stays accessible by stable ID", async t => {

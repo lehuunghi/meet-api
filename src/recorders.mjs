@@ -1,6 +1,7 @@
 import { error, json, jsonBody } from "./http.mjs";
 import { credentialPattern, installationSecret, normalizeDomain, seal, unseal } from "./security.mjs";
 import { defaultRecording } from "./site-config.mjs";
+import { clearCheck, nowSeconds, probeConnection, storeCheck } from "./resource-checks.mjs";
 
 const nodeId = /^[a-f0-9]{32}$/;
 const encoder = new TextEncoder();
@@ -15,21 +16,36 @@ function originFor(value) {
   }
 }
 
-export async function manageRecorders(request, env, path, person) {
+export async function manageRecorders(request, env, path, person, outbound) {
   if (path === "/v1/admin/recorders" && request.method === "GET") {
-    const result = await env.DB.prepare(`SELECT id, name, origin,
+    const result = await env.DB.prepare(`SELECT id, name, origin, enabled, c.state, c.checked_at AS checkedAt, c.capacity, c.active,
       (SELECT COUNT(*) FROM site_recorders WHERE recorder_id = recorder_nodes.id) AS assigned_count
-      FROM recorder_nodes ORDER BY name, id`).all();
+      FROM recorder_nodes LEFT JOIN resource_checks c ON c.kind = 'recorder' AND c.resource_id = id ORDER BY name, id`).all();
     return json({ nodes: result.results });
   }
   if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể quản lý máy ghi.");
   const id = path.split("/")[4];
   if (nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}/sites`) return distributeRecorder(request, env, id);
+  if (nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}/check` && request.method === "POST") {
+    const node = await env.DB.prepare("SELECT * FROM recorder_nodes WHERE id = ?").bind(id).first();
+    if (!node) return error(404, "Không tìm thấy máy ghi.");
+    const { limit } = await jsonBody(request, 512);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 0 || limit > 100)) return error(400, "Giới hạn từ 0 đến 100 lớp.");
+    const result = await checkRecorder(env, node, outbound, limit);
+    return limit !== undefined && result.state !== "online" ? error(502, "Máy ghi không nhận giới hạn mới.") : json(result);
+  }
+  if (nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}` && request.method === "PUT") {
+    const { enabled } = await jsonBody(request, 512);
+    if (typeof enabled !== "boolean") return error(400, "Chọn trạng thái máy ghi.");
+    const result = await env.DB.prepare("UPDATE recorder_nodes SET enabled = ? WHERE id = ?").bind(Number(enabled), id).run();
+    return result.meta.changes ? json({ enabled }) : error(404, "Không tìm thấy máy ghi.");
+  }
   if (request.method === "DELETE" && nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}`) {
     const assigned = await env.DB.prepare("SELECT 1 FROM site_recorders WHERE recorder_id = ? LIMIT 1").bind(id).first();
     if (assigned) return error(409, "Gỡ phân công máy ghi trước khi xóa.");
     try {
       const removed = await env.DB.prepare("DELETE FROM recorder_nodes WHERE id = ?").bind(id).run();
+      if (removed.meta.changes) await clearCheck(env, "recorder", id).run();
       return removed.meta.changes ? json({}) : error(404, "Không tìm thấy máy ghi.");
     } catch (cause) {
       if (String(cause).includes("FOREIGN KEY")) return error(409, "Máy ghi vừa được phân công.");
@@ -53,6 +69,21 @@ export async function manageRecorders(request, env, path, person) {
     throw cause;
   }
   return json({ id: nextId, name, origin }, 201);
+}
+
+async function checkRecorder(env, node, outbound, limit) {
+  const { secret } = await unseal(node.credential, "recorder:" + node.id, await installationSecret(env, "SITE_CONFIG_KEY"));
+  const result = await probeConnection(outbound, node.origin + "/capacity", secret, limit === undefined ? {} : { limit }, response =>
+    Number.isInteger(response?.limit) && response.limit >= 0 && response.limit <= 100 &&
+    Number.isInteger(response.active) && response.active >= 0 ? { capacity: response.limit, active: response.active } : null);
+  return storeCheck(env, "recorder", node.id, result);
+}
+
+export async function checkDueRecorders(env) {
+  const { results } = await env.DB.prepare(`SELECT n.* FROM recorder_nodes n LEFT JOIN resource_checks c ON c.kind = 'recorder' AND c.resource_id = n.id
+    WHERE n.enabled = 1 AND (c.checked_at IS NULL OR c.checked_at <= ? OR (c.state = 'retry' AND c.checked_at <= ?))
+    ORDER BY COALESCE(c.checked_at, 0), n.id LIMIT 8`).bind(nowSeconds() - 86400, nowSeconds() - 300).all();
+  await Promise.allSettled(results.map(node => checkRecorder(env, node, fetch)));
 }
 
 async function distributeRecorder(request, env, id) {
@@ -111,8 +142,9 @@ async function changeAssignment(env, id, key, site, assigned, revision) {
 }
 
 export async function assignedRecorders(env, site) {
-  const { results } = await env.DB.prepare(`SELECT id, name, origin, credential FROM site_recorders
+  const { results } = await env.DB.prepare(`SELECT id, name, origin, credential, enabled, c.state, c.capacity FROM site_recorders
     JOIN recorder_nodes ON recorder_nodes.id = site_recorders.recorder_id
+    LEFT JOIN resource_checks c ON c.kind = 'recorder' AND c.resource_id = recorder_nodes.id
     WHERE site_id = ? ORDER BY priority`).bind(site.id).all();
   return results;
 }
@@ -136,7 +168,7 @@ export function replaceRecorderAssignments(env, siteId, ids, sealed) {
   ];
 }
 
-export async function resolveRecording(env, site, recording = defaultRecording, nodes) {
+export async function resolveRecording(env, site, recording = defaultRecording, nodes, respectHealth = true) {
   if (recording.mode !== "cloudflare" || !nodes.length) return recording;
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const recorders = await Promise.all(nodes.map(async node => {
@@ -144,7 +176,9 @@ export async function resolveRecording(env, site, recording = defaultRecording, 
     const hmac = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const token = Array.from(new Uint8Array(await crypto.subtle.sign("HMAC", hmac,
       encoder.encode("site\n" + site.id + "\nhttps://" + site.domain))), value => value.toString(16).padStart(2, "0")).join("");
-    return { origin: node.origin, token };
+    return { origin: node.origin, token, disabled: respectHealth && (!node.enabled || node.state === "offline" || node.capacity === 0) };
   }));
-  return { ...recording, recorder: recorders[0], recorders };
+  const active = recorders.filter(node => !node.disabled).map(({ origin, token }) => ({ origin, token }));
+  return { ...recording, recorder: active[0] ?? null, recorders: active,
+    ...(active.length < recorders.length ? { retiredRecorders: recorders.filter(node => node.disabled) } : {}) };
 }
