@@ -11,6 +11,36 @@ const keyFor = (site, kind, name) => `sites/${site.id}/${kind}/${name}`;
 const validName = /^[0-9]{14}-[0-9a-f]{32}\.(?:json|tar\.gz\.age)$/;
 const backupName = suffix => new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14) + "-" + id() + suffix;
 
+export function backupStores(env) {
+  return [ { id: "primary", bucket: env.BACKUPS, name: env.BACKUP_BUCKET_NAME },
+    { id: "secondary", bucket: env.BACKUPS_SECONDARY, name: env.BACKUP_SECONDARY_BUCKET_NAME },
+  ].filter(store => store.bucket);
+}
+
+export function isBackupBucket(env, name) {
+  return name === env.BACKUP_BUCKET_NAME || name === env.BACKUP_SECONDARY_BUCKET_NAME;
+}
+
+function readStore(request, env) {
+  const selected = new URL(request.url).searchParams.get("store") ?? "primary";
+  return backupStores(env).find(store => store.id === selected)?.bucket;
+}
+
+function uploadDestinations(env, row) {
+  // Existing uploads keep the raw ID, even after the second bucket is activated.
+  const [primary, secondary] = row.upload_id.startsWith("[") ? JSON.parse(row.upload_id) : [row.upload_id];
+  if (secondary && !env.BACKUPS_SECONDARY) return null;
+  return [ [env.BACKUPS, primary], ...(secondary ? [[env.BACKUPS_SECONDARY, secondary]] : []) ];
+}
+
+async function abortUpload(env, row) {
+  const destinations = uploadDestinations(env, row);
+  if (!destinations) throw new Error("Backup mirror binding is unavailable");
+  for (const [bucket, uploadId] of destinations) {
+    if (!await bucket.head(row.object_key)) await bucket.resumeMultipartUpload(row.object_key, uploadId).abort();
+  }
+}
+
 export async function siteSnapshot(site, env) {
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const config = await unseal(site.sealed_config, site.id, key);
@@ -26,7 +56,9 @@ export async function restoreStoredConfig(request, env, site, name) {
   const { confirmDomain } = await jsonBody(request, 512);
   if (confirmDomain !== site.domain) return error(400, "Xác nhận đúng tên miền cần phục hồi.");
   if (site.enabled && site.credential_hash) return error(409, "Kết thúc Live và tạm dừng website trước khi phục hồi.");
-  const object = await env.BACKUPS.get(keyFor(site, "config", name));
+  const bucket = readStore(request, env);
+  if (!bucket) return error(404, "Kho sao lưu chưa được kết nối.");
+  const object = await bucket.get(keyFor(site, "config", name));
   if (!object || object.size > 131072) return error(404, "Không tìm thấy bản sao cấu hình.");
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   let restored;
@@ -41,7 +73,7 @@ export async function restoreStoredConfig(request, env, site, name) {
   } catch {
     return error(400, "Không xác minh được bản sao cấu hình.");
   }
-  if (config.recording?.storage && config.recording.storage.bucket === env.BACKUP_BUCKET_NAME) {
+  if (config.recording?.storage && isBackupBucket(env, config.recording.storage.bucket)) {
     return error(409, "Kho R2 sao lưu được dành riêng.");
   }
   if (config.recording?.mode === "cloudflare" && site.domain !== restored.domain && !(await assignedRecorders(env, site)).length) {
@@ -66,16 +98,26 @@ async function saveConfigBackup(env, site) {
   const name = backupName(".json");
   const key = keyFor(site, "config", name);
   if (await deletingSite(env, site)) return null;
-  await env.BACKUPS.put(key, JSON.stringify(await siteSnapshot(site, env)), {
-    httpMetadata: { contentType: "application/json" }, customMetadata: { domain: site.domain },
-  });
+  const stores = backupStores(env);
+  const contents = JSON.stringify(await siteSnapshot(site, env));
+  const options = { httpMetadata: { contentType: "application/json" }, customMetadata: { domain: site.domain } };
+  await env.BACKUPS.put(key, contents, options);
+  // A failed mirror leaves the primary copy intact and the schedule due for retry.
+  let mirrored = false;
+  if (env.BACKUPS_SECONDARY) {
+    try {
+      await env.BACKUPS_SECONDARY.put(key, contents, options);
+      mirrored = true;
+    } catch { console.error("Could not mirror Meet configuration backup"); }
+  }
   const result = await env.DB.prepare(`UPDATE sites SET config_backup_day = ? WHERE id = ?
-    AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)`).bind(localDate(), site.id, site.id).run();
+    AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)`).bind(
+      !env.BACKUPS_SECONDARY || mirrored ? localDate() : null, site.id, site.id).run();
   if (!result.meta.changes) {
-    await env.BACKUPS.delete(key);
+    await Promise.all(stores.map(({ bucket }) => bucket.delete(key)));
     return null;
   }
-  return name;
+  return { name, mirrored };
 }
 
 export function deletingSite(env, site) {
@@ -96,34 +138,39 @@ export async function deleteSite(request, env, site) {
   const { results } = await env.DB.prepare("SELECT * FROM backup_uploads WHERE site_id = ? AND completed_at IS NULL")
     .bind(site.id).all();
   for (const upload of results) {
-    if (!await env.BACKUPS.head(upload.object_key)) {
-      await env.BACKUPS.resumeMultipartUpload(upload.object_key, upload.upload_id).abort();
-    }
+    await abortUpload(env, upload);
     await env.DB.prepare("DELETE FROM backup_uploads WHERE id = ?").bind(upload.id).run();
   }
-  const { objects, truncated } = await env.BACKUPS.list({ prefix: `sites/${site.id}/`, limit: 1000 });
-  if (objects.length) await env.BACKUPS.delete(objects.map(object => object.key));
-  if (truncated) return error(409, "Đã xóa một phần bản sao. Bấm Xóa website lần nữa để tiếp tục.");
+  let remaining = false;
+  for (const { bucket } of backupStores(env)) {
+    const { objects, truncated } = await bucket.list({ prefix: `sites/${site.id}/`, limit: 1000 });
+    if (objects.length) await bucket.delete(objects.map(object => object.key));
+    remaining ||= truncated;
+  }
+  if (remaining) return error(409, "Đã xóa một phần bản sao. Bấm Xóa website lần nữa để tiếp tục.");
   await env.DB.prepare("DELETE FROM sites WHERE id = ? AND enabled = 0 AND credential_hash IS NULL").bind(site.id).run();
   return json({ deleted: true });
 }
 
 export async function adminBackups(request, env, site, tail) {
   if (!env.BACKUPS) return error(503, "Worker chưa được kết nối kho R2 sao lưu.");
+  const bucket = readStore(request, env);
+  if (!bucket) return error(404, "Kho sao lưu chưa được kết nối.");
   if (tail.length === 0 && request.method === "GET") {
     const cursor = new URL(request.url).searchParams.get("cursor");
-    const listed = await env.BACKUPS.list({ prefix: `sites/${site.id}/`, limit: 100, ...(cursor ? { cursor } : {}) });
+    const listed = await bucket.list({ prefix: `sites/${site.id}/`, limit: 100, ...(cursor ? { cursor } : {}) });
     const items = listed.objects.map(object => {
       const [, , kind, name] = object.key.split("/");
       return { kind, name, size: object.size, uploaded: object.uploaded.toISOString() };
     });
-    return json({ items, cursor: listed.truncated ? listed.cursor : null });
+    return json({ items, cursor: listed.truncated ? listed.cursor : null,
+      stores: backupStores(env).map(({ id, name }) => ({ id, name: name ?? null })) });
   }
   if (tail.length === 0 && request.method === "POST") {
     const { kind } = await jsonBody(request, 512);
     if (kind === "config") {
-      const name = await saveConfigBackup(env, site);
-      return name ? json({ name }, 201) : error(409, "Website đang được xóa.");
+      const result = await saveConfigBackup(env, site);
+      return result ? json({ ...result, mirrorEnabled: !!env.BACKUPS_SECONDARY }, 201) : error(409, "Website đang được xóa.");
     }
     if (kind === "vps" && site.credential_hash) {
       await env.DB.prepare("UPDATE sites SET backup_requested_at = ? WHERE id = ?").bind(now(), site.id).run();
@@ -135,7 +182,7 @@ export async function adminBackups(request, env, site, tail) {
   if (tail.length !== 2 || request.method !== "GET" || !["config", "vps"].includes(kind) || !validName.test(name)) {
     return error(404, "Không tìm thấy bản sao lưu.");
   }
-  const object = await env.BACKUPS.get(keyFor(site, kind, name));
+  const object = await bucket.get(keyFor(site, kind, name));
   if (!object) return error(404, "Không tìm thấy bản sao lưu.");
   return new Response(object.body, { headers: {
     "Content-Type": kind === "config" ? "application/json" : "application/octet-stream",
@@ -152,19 +199,20 @@ export async function uploadBackup(request, env, site, tail) {
     const uploadKey = id();
     const name = backupName(".tar.gz.age");
     const objectKey = keyFor(site, "vps", name);
-    const upload = await env.BACKUPS.createMultipartUpload(objectKey, {
-      httpMetadata: { contentType: "application/octet-stream" }, customMetadata: { domain: site.domain },
-    });
+    const options = { httpMetadata: { contentType: "application/octet-stream" }, customMetadata: { domain: site.domain } };
+    const uploads = [];
     try {
+      for (const { bucket } of backupStores(env)) uploads.push(await bucket.createMultipartUpload(objectKey, options));
+      const ids = uploads.map(upload => upload.uploadId);
       const result = await env.DB.prepare(`INSERT INTO backup_uploads (id, site_id, object_key, upload_id, created_at)
         SELECT ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM backup_uploads WHERE site_id = ? AND completed_at IS NULL) < 3`)
-        .bind(uploadKey, site.id, objectKey, upload.uploadId, now(), site.id).run();
+        .bind(uploadKey, site.id, objectKey, ids.length === 1 ? ids[0] : JSON.stringify(ids), now(), site.id).run();
       if (!result.meta.changes) {
-        await upload.abort();
+        await Promise.allSettled(uploads.map(upload => upload.abort()));
         return error(429, "Có quá nhiều bản sao đang tải lên.");
       }
     } catch (cause) {
-      await upload.abort();
+      await Promise.allSettled(uploads.map(upload => upload.abort()));
       throw cause;
     }
     return json({ id: uploadKey, partSize, maxParts }, 201);
@@ -173,21 +221,31 @@ export async function uploadBackup(request, env, site, tail) {
   if (!/^[a-f0-9]{32}$/.test(uploadKey ?? "")) return error(404, "Không tìm thấy lượt tải.");
   const upload = await env.DB.prepare("SELECT * FROM backup_uploads WHERE id = ? AND site_id = ?").bind(uploadKey, site.id).first();
   if (!upload) return error(404, "Không tìm thấy lượt tải.");
-  const multipart = env.BACKUPS.resumeMultipartUpload(upload.object_key, upload.upload_id);
+  const destinations = uploadDestinations(env, upload);
+  if (!destinations) return error(503, "Kho sao lưu thứ hai tạm thời chưa được kết nối.");
   if (request.method === "PUT" && item === "parts" && tail.length === 3 && /^[1-9][0-9]{0,4}$/.test(part) && Number(part) <= maxParts) {
     const bytes = await limitedBody(request, partSize);
     if (!bytes.length) return error(400, "Phần tải trống.");
-    return json(await multipart.uploadPart(Number(part), bytes));
+    const parts = await Promise.all(destinations.map(([bucket, uploadId]) =>
+      bucket.resumeMultipartUpload(upload.object_key, uploadId).uploadPart(Number(part), bytes)));
+    return json({ partNumber: Number(part), etag: parts.length === 1 ? parts[0].etag : JSON.stringify(parts.map(entry => entry.etag)) });
   }
   if (request.method === "POST" && item === "complete" && tail.length === 2) {
-    const { parts } = await jsonBody(request, 1024 * 1024);
+    const { parts } = await jsonBody(request, 2 * 1024 * 1024);
     if (!Array.isArray(parts) || !parts.length || parts.length > maxParts || !parts.every((entry, index) =>
-      entry?.partNumber === index + 1 && typeof entry.etag === "string" && entry.etag.length > 0 && entry.etag.length <= 128)) {
+      entry?.partNumber === index + 1 && validETags(entry.etag, destinations.length))) {
       return error(400, "Danh sách phần tải chưa hợp lệ.");
     }
     // Completing an upload can succeed before the response reaches the VPS.
-    const completed = await env.BACKUPS.head(upload.object_key) ??
-      await multipart.complete(parts.map(({ partNumber, etag }) => ({ partNumber, etag })));
+    const copies = await Promise.all(destinations.map(async ([bucket, uploadId], index) => {
+      const existing = await bucket.head(upload.object_key);
+      if (existing) return existing;
+      const bucketParts = parts.map(({ partNumber, etag }) => ({
+        partNumber, etag: destinations.length === 1 ? etag : JSON.parse(etag)[index],
+      }));
+      return bucket.resumeMultipartUpload(upload.object_key, uploadId).complete(bucketParts);
+    }));
+    const completed = copies[0];
     const timestamp = Math.floor(completed.uploaded.getTime() / 1000);
     await env.DB.batch([
       env.DB.prepare("UPDATE sites SET vps_backup_at = MAX(COALESCE(vps_backup_at, 0), ?) WHERE id = ?").bind(timestamp, site.id),
@@ -196,11 +254,20 @@ export async function uploadBackup(request, env, site, tail) {
     return json({ key: completed.key, size: completed.size });
   }
   if (request.method === "DELETE" && tail.length === 1) {
-    if (!await env.BACKUPS.head(upload.object_key)) await multipart.abort();
+    await abortUpload(env, upload);
     await env.DB.prepare("DELETE FROM backup_uploads WHERE id = ? AND site_id = ?").bind(uploadKey, site.id).run();
     return json({});
   }
   return error(404, "Không tìm thấy chức năng sao lưu.");
+}
+
+function validETags(tag, count) {
+  if (typeof tag !== "string" || !tag.length || tag.length > 160) return false;
+  if (count === 1) return tag.length <= 128;
+  try {
+    const tags = JSON.parse(tag);
+    return Array.isArray(tags) && tags.length === count && tags.every(value => typeof value === "string" && value.length > 0 && value.length <= 64);
+  } catch { return false; }
 }
 
 export async function scheduledBackups(env) {
@@ -208,7 +275,7 @@ export async function scheduledBackups(env) {
   const stale = await env.DB.prepare("SELECT * FROM backup_uploads WHERE created_at < ? LIMIT 4").bind(now() - 24 * 3600).all();
   for (const upload of stale.results) {
     try {
-      if (!upload.completed_at) await env.BACKUPS.resumeMultipartUpload(upload.object_key, upload.upload_id).abort();
+      if (!upload.completed_at) await abortUpload(env, upload);
     } catch { /* R2 lifecycle may already have removed the multipart upload. */ }
     await env.DB.prepare("DELETE FROM backup_uploads WHERE id = ?").bind(upload.id).run();
   }

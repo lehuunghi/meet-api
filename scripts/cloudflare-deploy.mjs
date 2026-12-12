@@ -9,11 +9,13 @@ const host = normalizeDomain(env.DEPLOY_DOMAIN);
 const workerName = env.MEET_WORKER_NAME || "meet-api";
 const dbName = env.MEET_D1_NAME || "meet-api";
 const bucket = env.MEET_BACKUP_BUCKET || "meet-api-backups";
+const secondary = env.MEET_BACKUP_SECONDARY_BUCKET || "meet-api-backups-secondary";
+const validBucket = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
 if (!host || !token || !/^[a-f0-9]{32}$/.test(account ?? "") ||
     !/^[a-z0-9][a-z0-9-]{0,56}[a-z0-9]$/.test(workerName) ||
     !/^[a-zA-Z0-9_-]{1,63}$/.test(dbName) ||
-    !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) {
+    !validBucket.test(bucket) || !validBucket.test(secondary) || bucket === secondary) {
   throw new Error("Check the Cloudflare account, domain and resource names.");
 }
 
@@ -69,7 +71,9 @@ const list = await cloud(dbPath + "?" + new URLSearchParams({ name: dbName }));
 const database = list.find(item => item.name === dbName) ?? await cloud(dbPath, "POST", { name: dbName });
 if (!/^[a-f0-9-]{36}$/.test(database.uuid ?? "")) throw new Error("Cloudflare did not return a valid D1 database ID.");
 const buckets = scope + "/r2/buckets";
-if (!await cloud(buckets + "/" + bucket, "GET", undefined, true)) await cloud(buckets, "POST", { name: bucket });
+for (const name of [bucket, secondary]) {
+  if (!await cloud(buckets + "/" + name, "GET", undefined, true)) await cloud(buckets, "POST", { name });
+}
 
 const config = {
   name: workerName,
@@ -79,10 +83,10 @@ const config = {
   preview_urls: false,
   routes: [{ pattern: host, custom_domain: true }],
   d1_databases: [{ binding: "DB", database_name: dbName, database_id: database.uuid, migrations_dir: "migrations" }],
-  r2_buckets: [{ binding: "BACKUPS", bucket_name: bucket }],
-  vars: { BACKUP_BUCKET_NAME: bucket },
+  r2_buckets: [{ binding: "BACKUPS", bucket_name: bucket }, { binding: "BACKUPS_SECONDARY", bucket_name: secondary }],
+  vars: { BACKUP_BUCKET_NAME: bucket, BACKUP_SECONDARY_BUCKET_NAME: secondary },
   triggers: { crons: ["*/30 * * * *"] },
 };
 writeFileSync("wrangler.generated.json", JSON.stringify(config, null, 2) + "\n");
 writeFileSync(join(env.RUNNER_TEMP, "meet-worker-secrets.json"), JSON.stringify(secrets), { mode: 0o600 });
-console.log(`Prepared ${workerName} with D1 ${dbName} and R2 ${bucket} for ${host}.`);
+console.log(`Prepared ${workerName} with D1 ${dbName} and R2 ${bucket}, ${secondary} for ${host}.`);

@@ -362,7 +362,7 @@ test("Deploy to Cloudflare setup key creates one admin and preserves encrypted b
   assert.equal((await config.json()).appId, "alpha");
 });
 
-function testR2() {
+function testR2(tagPrefix = "") {
   const objects = new Map();
   const uploads = new Map();
   async function put(key, body) {
@@ -377,9 +377,10 @@ function testR2() {
       uploadId,
       async uploadPart(partNumber, data) {
         parts.set(partNumber, Buffer.from(data));
-        return { partNumber, etag: String(partNumber) };
+        return { partNumber, etag: tagPrefix + partNumber };
       },
       async complete(list) {
+        for (const part of list) assert.equal(part.etag, tagPrefix + part.partNumber);
         uploads.delete(uploadId);
         return put(key, Buffer.concat(list.map(part => parts.get(part.partNumber))));
       },
@@ -437,6 +438,64 @@ test("R2 keeps separate configuration and VPS archives for each domain", async t
   assert.deepEqual(backups.map(item => item.kind), ["config", "vps"]);
   const vps = await worker.call(configPath + "/vps/" + backups[1].name, "GET", adminToken);
   assert.deepEqual(new Uint8Array(await vps.arrayBuffer()), new Uint8Array([1, 2, 3]));
+});
+
+test("R2 mirrors new archives using the ETags returned by each bucket and can download the mirror independently", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  worker.env.BACKUPS = testR2("primary-");
+  await worker.admin("school1.edu.vn", { appId: "alpha", appSecret: providerSecret });
+  worker.setProof(await hash(token));
+  const { id } = await (await worker.enroll("school1.edu.vn", token)).json();
+  const endpoint = "/v1/site-backups";
+  const begin = async () => endpoint + "/" + (await (await worker.call(endpoint, "POST", token, undefined, id)).json()).id;
+  const olderUpload = await begin();
+  worker.env.BACKUPS_SECONDARY = testR2("secondary-");
+  worker.env.BACKUP_SECONDARY_BUCKET_NAME = "secondary-backups";
+  const path = "/v1/admin/sites/school1.edu.vn/backups";
+  const { name, mirrored } = await (await worker.call(path, "POST", adminToken, { kind: "config" })).json();
+  assert.equal(mirrored, true);
+  const second = await worker.call(`${path}/config/${name}?store=secondary`, "GET", adminToken);
+  const first = await worker.call(`${path}/config/${name}`, "GET", adminToken);
+  assert.equal(await second.text(), await first.text());
+
+  for (const upload of [olderUpload, await begin()]) {
+    const part = await (await worker.call(upload + "/parts/1", "PUT", token, new Uint8Array([1, 2, 3]), id)).json();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await worker.call(upload + "/complete", "POST", token, { parts: [part] }, id)).status, 200);
+    }
+  }
+  const { items, stores } = await (await worker.call(path + "?store=secondary", "GET", adminToken)).json();
+  assert.equal(stores[1].name, "secondary-backups");
+  assert.deepEqual(items.map(item => item.kind), ["config", "vps"]);
+  const archive = await worker.call(`${path}/vps/${items[1].name}?store=secondary`, "GET", adminToken);
+  assert.deepEqual(new Uint8Array(await archive.arrayBuffer()), new Uint8Array([1, 2, 3]));
+});
+
+test("recorder distribution applies only to the selected websites and guards against stale edits", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const registry = "/v1/admin/recorders";
+  const create = async (name, origin) => (await worker.call(registry, "POST", adminToken, { name, origin, secret: token })).json();
+  const first = await create("First", "https://first.example.org");
+  const second = await create("Second", "https://second.example.org");
+  await worker.admin("school1.edu.vn", { recorderIds: [first.id] });
+  await worker.admin("school2.edu.vn", {});
+  const path = registry + "/" + second.id + "/sites";
+  const { sites } = await (await worker.call(path + "?q=school1", "GET", adminToken)).json();
+  assert.deepEqual(sites.map(site => [site.domain, site.assigned]), [["school1.edu.vn", 0]]);
+  const request = async (site, assigned) => (await (await worker.call(path, "PUT", adminToken, {
+    changes: [{ domain: site.domain, revision: site.revision, assigned }],
+  })).json()).results[0];
+  assert.equal((await request(sites[0], true)).error, null);
+  const view = async domain => (await worker.call("/v1/admin/sites/" + domain, "GET", adminToken)).json();
+  assert.deepEqual((await view("school1.edu.vn")).recorderIds, [first.id, second.id]);
+  assert.deepEqual((await view("school2.edu.vn")).recorderIds, []);
+  assert.match((await request(sites[0], false)).error, /vừa thay đổi/);
+  assert.match((await request(await view("school1.edu.vn"), false)).error, /Tạm dừng/);
+  await worker.admin("school1.edu.vn", { enabled: false });
+  assert.equal((await request(await view("school1.edu.vn"), false)).error, null);
+  assert.deepEqual((await view("school1.edu.vn")).recorderIds, [first.id]);
 });
 
 test("recorder credentials follow a renamed site and R2 config stays accessible by stable ID", async t => {

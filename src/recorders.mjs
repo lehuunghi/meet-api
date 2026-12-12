@@ -17,12 +17,15 @@ function originFor(value) {
 
 export async function manageRecorders(request, env, path, person) {
   if (path === "/v1/admin/recorders" && request.method === "GET") {
-    const result = await env.DB.prepare("SELECT id, name, origin FROM recorder_nodes ORDER BY name, id").all();
+    const result = await env.DB.prepare(`SELECT id, name, origin,
+      (SELECT COUNT(*) FROM site_recorders WHERE recorder_id = recorder_nodes.id) AS assigned_count
+      FROM recorder_nodes ORDER BY name, id`).all();
     return json({ nodes: result.results });
   }
   if (person.role !== "admin") return error(403, "Chỉ quản trị viên có thể quản lý máy ghi.");
   const id = path.split("/")[4];
-  if (request.method === "DELETE" && nodeId.test(id ?? "")) {
+  if (nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}/sites`) return distributeRecorder(request, env, id);
+  if (request.method === "DELETE" && nodeId.test(id ?? "") && path === `/v1/admin/recorders/${id}`) {
     const assigned = await env.DB.prepare("SELECT 1 FROM site_recorders WHERE recorder_id = ? LIMIT 1").bind(id).first();
     if (assigned) return error(409, "Gỡ phân công máy ghi trước khi xóa.");
     try {
@@ -50,6 +53,61 @@ export async function manageRecorders(request, env, path, person) {
     throw cause;
   }
   return json({ id: nextId, name, origin }, 201);
+}
+
+async function distributeRecorder(request, env, id) {
+  if (!await env.DB.prepare("SELECT 1 FROM recorder_nodes WHERE id = ?").bind(id).first()) {
+    return error(404, "Không tìm thấy máy ghi.");
+  }
+  if (request.method === "GET") {
+    const params = new URL(request.url).searchParams;
+    const after = normalizeDomain(params.get("after"));
+    const search = (params.get("q") ?? "").trim().toLowerCase().slice(0, 253);
+    const { results } = await env.DB.prepare(`SELECT sites.domain, sites.revision, sites.enabled,
+      EXISTS(SELECT 1 FROM site_recorders WHERE recorder_id = ? AND site_id = sites.id) AS assigned
+      FROM sites WHERE domain > ? AND instr(domain, ?) > 0
+      AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = sites.id) ORDER BY domain LIMIT 101`)
+      .bind(id, after, search).all();
+    return json({ sites: results.slice(0, 100), next: results.length > 100 ? results[99].domain : null });
+  }
+  if (request.method !== "PUT") return error(405, "Thao tác không hợp lệ.");
+  const { changes } = await jsonBody(request, 8192);
+  if (!Array.isArray(changes) || !changes.length || changes.length > 10 ||
+      !changes.every(entry => entry && typeof entry.domain === "string" && normalizeDomain(entry.domain) === entry.domain &&
+        typeof entry.assigned === "boolean" && Number.isSafeInteger(entry.revision)) ||
+      new Set(changes.map(entry => entry.domain)).size !== changes.length) {
+    return error(400, "Danh sách phân phối máy ghi chưa hợp lệ.");
+  }
+  const key = await installationSecret(env, "SITE_CONFIG_KEY");
+  const results = [];
+  for (const { domain, assigned, revision } of changes) {
+    const site = await env.DB.prepare(`SELECT sites.* FROM sites WHERE domain = ?
+      AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = sites.id)`).bind(domain).first();
+    const message = await changeAssignment(env, id, key, site, assigned, revision);
+    results.push({ domain, error: message });
+  }
+  return json({ results });
+}
+
+async function changeAssignment(env, id, key, site, assigned, revision) {
+  if (!site) return "Không tìm thấy website.";
+  const nodes = await assignedRecorders(env, site);
+  if (nodes.some(node => node.id === id) === assigned) return null;
+  if (site.revision !== revision) return "Website vừa thay đổi. Hãy mở lại danh sách.";
+  if (!assigned && site.enabled) return "Tạm dừng Live và kết thúc lượt ghi trước khi gỡ máy ghi.";
+  const config = await unseal(site.sealed_config, site.id, key);
+  const ids = assigned ? [...nodes.map(node => node.id), id] : nodes.filter(node => node.id !== id).map(node => node.id);
+  if (ids.length > 8) return "Website đã có tối đa 8 máy ghi.";
+  if (!ids.length && config.recording?.mode === "cloudflare" && !config.recording.recorders?.length && !config.recording.recorder) {
+    return "Chọn chế độ ghi khác hoặc cấp một máy ghi thay thế trước khi gỡ máy cuối.";
+  }
+  const sealed = await seal(config, site.id, key);
+  const update = env.DB.prepare(`UPDATE sites SET sealed_config = ?, revision = revision + 1 WHERE id = ? AND revision = ?
+    AND EXISTS (SELECT 1 FROM recorder_nodes WHERE id = ?)
+    AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)`)
+    .bind(sealed, site.id, revision, id, site.id);
+  const [result] = await env.DB.batch([update, ...replaceRecorderAssignments(env, site.id, ids, sealed)]);
+  return result.meta.changes ? null : "Website hoặc máy ghi vừa thay đổi. Hãy mở lại danh sách.";
 }
 
 export async function assignedRecorders(env, site) {

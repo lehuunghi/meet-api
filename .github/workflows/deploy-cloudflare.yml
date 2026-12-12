@@ -31,6 +31,7 @@ jobs:
       MEET_WORKER_NAME: ${{ vars.MEET_WORKER_NAME }}
       MEET_D1_NAME: ${{ vars.MEET_D1_NAME }}
       MEET_BACKUP_BUCKET: ${{ vars.MEET_BACKUP_BUCKET }}
+      MEET_BACKUP_SECONDARY_BUCKET: ${{ vars.MEET_BACKUP_SECONDARY_BUCKET }}
       WRANGLER_SEND_METRICS: 'false'
     steps:
       - uses: actions/checkout@v4

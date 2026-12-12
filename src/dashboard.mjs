@@ -78,11 +78,18 @@ const html = `<!doctype html>
   </section>
   <section id="settings" hidden>
     <div class="section-head">
-      <div><h1>Cài đặt</h1><p>Khai báo máy ghi một lần rồi cấp cho website trong mục Chi tiết.</p></div>
-      <button type="button" class="primary" id="new-recorder" hidden>Thêm máy ghi</button>
+      <div><h1>Cài đặt</h1><p>Quản lý cấu hình Live và máy ghi theo website.</p></div>
+    </div>
+    <div class="section-head">
+      <div><h2>Cloudflare SFU</h2><p>Chọn website để quản lý ứng dụng Live và phân bổ phiên.</p></div>
+      <button type="button" id="pick-sfu-site">Chọn website</button>
+    </div>
+    <div class="section-head">
+      <div><h2>Máy ghi</h2><p>Khai báo máy ghi và chọn các website được cấp.</p></div>
+      <div class="actions"><button type="button" id="recorder-guide">Hướng dẫn cài đặt</button><button type="button" class="primary" id="new-recorder" hidden>Thêm máy ghi</button></div>
     </div>
     <div class="panel table-wrap"><table>
-      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Thao tác</th></tr></thead>
+      <thead><tr><th scope="col">Máy ghi</th><th scope="col">Địa chỉ HTTPS</th><th scope="col">Website được cấp</th><th scope="col">Thao tác</th></tr></thead>
       <tbody id="recorder-list"></tbody>
     </table></div>
   </section>

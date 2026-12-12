@@ -20,6 +20,9 @@
       },
       "BACKUPS": {
         "description": "Kho R2 riêng tư cho các bản sao lưu website."
+      },
+      "BACKUPS_SECONDARY": {
+        "description": "Kho R2 riêng tư giữ bản sao thứ hai của dữ liệu website."
       }
     }
   },

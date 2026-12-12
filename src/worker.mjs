@@ -2,7 +2,7 @@ import { credentialPattern, equal, hash, installationSecret, normalizeDomain, ra
 import { bearer, error, json, jsonBody, limitedBody } from "./http.mjs";
 import { expired, localDate, validDate } from "./dates.mjs";
 import { accounts, adminIdentity, sweepAccounts } from "./accounts.mjs";
-import { adminBackups, deleteSite, deletingSite, restoreStoredConfig, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
+import { adminBackups, deleteSite, deletingSite, isBackupBucket, restoreStoredConfig, scheduledBackups, siteSnapshot, uploadBackup } from "./backups.mjs";
 import { serveDashboard } from "./dashboard.mjs";
 import { assignedRecorders, manageRecorders, recorderIds, replaceRecorderAssignments, resolveRecording } from "./recorders.mjs";
 import { defaultBackup, defaultRecording, publicRecording, readBackup, readRecording, readSFUs, siteSFUs, versionPattern } from "./site-config.mjs";
@@ -55,10 +55,10 @@ async function admin(request, env, path) {
     const after = normalizeDomain(url.searchParams.get("after"));
     const search = (url.searchParams.get("q") ?? "").trim().toLowerCase().slice(0, 253);
     const { results } = await env.DB.prepare(`SELECT domain, app_id, enabled, registered_on, expires_on, installed_version,
-      credential_hash IS NOT NULL AS connected, config_backup_day, vps_backup_at FROM sites
+      requested_version, update_error, credential_hash IS NOT NULL AS connected, config_backup_day, vps_backup_at FROM sites
       WHERE domain > ? AND instr(domain, ?) > 0 ORDER BY domain LIMIT 101`).bind(after, search).all();
     return json({ sites: results.slice(0, 100).map(site => ({ ...site, expired: expired(site) })),
-      next: results.length > 100 ? results[99].domain : null, today: localDate() });
+      next: results.length > 100 ? results[99].domain : null, today: localDate(), release: await latestRelease(env) ?? null });
   }
   const domain = normalizeDomain(path.split("/")[4] ?? "");
   if (!domain) return error(400, "Invalid domain");
@@ -156,7 +156,7 @@ async function admin(request, env, path) {
     }
     try {
       const config = await unseal(restored.sealed_config, restored.id, await installationSecret(env, "SITE_CONFIG_KEY"));
-      if (config.recording?.storage && config.recording.storage.bucket === env.BACKUP_BUCKET_NAME) {
+      if (config.recording?.storage && isBackupBucket(env, config.recording.storage.bucket)) {
         return error(409, "Kho R2 sao lưu được dành riêng.");
       }
       delete config.setup;
@@ -186,7 +186,8 @@ async function admin(request, env, path) {
       version: { installed: site.installed_version, lastSeen: site.last_seen_at, requested: site.requested_version,
         error: site.update_error, release: await latestRelease(env) ?? null },
       recording: publicRecording(config.recording), recorderIds: assigned.map(node => node.id),
-      backup: config.backup ?? defaultBackup, storage: { backupBucket: env.BACKUP_BUCKET_NAME ?? null } });
+      backup: config.backup ?? defaultBackup, storage: { backupBucket: env.BACKUP_BUCKET_NAME ?? null,
+        secondaryBackupBucket: env.BACKUPS_SECONDARY ? env.BACKUP_SECONDARY_BUCKET_NAME ?? "Kho thứ hai" : null } });
   }
   if (!["PUT", "POST"].includes(request.method)) return error(405, "Method not allowed");
   if (request.method === "POST" && site) return error(409, "Tên miền đã được đăng ký.");
@@ -223,7 +224,7 @@ async function admin(request, env, path) {
   if (site?.enabled && savedRecorders.some(node => !nextRecorders.some(entry => entry.origin === node.origin))) {
     return error(409, "Tạm dừng Live trước khi gỡ hoặc thay máy ghi Cloudflare.");
   }
-  if (recording.storage && recording.storage.bucket === env.BACKUP_BUCKET_NAME) {
+  if (recording.storage && isBackupBucket(env, recording.storage.bucket)) {
     return error(409, "Kho R2 sao lưu trung tâm được dành riêng, hãy chọn bucket video khác.");
   }
   const id = site?.id ?? crypto.randomUUID().replaceAll("-", "");
