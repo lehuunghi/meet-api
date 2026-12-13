@@ -17,17 +17,22 @@ export const dashboardScript = String.raw`(function startDashboard() {
     return node;
   };
 
+  const connectionMessage = "Chưa kết nối được với Meet API. Vui lòng thử lại.";
+  const connectionErrorStatus = error => error.status === 0 || error.status >= 500;
+  const apiError = (message, status) => Object.assign(new Error(message), { status });
+
   async function api(path, method = "GET", body) {
-    const response = await fetch(path, {
+    const options = {
       method, credentials: "same-origin",
+      ...(method === "GET" ? { signal: AbortSignal.timeout?.(12000) } : {}),
       ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-    });
-    const data = await response.json();
+    };
+    const response = await fetch(path, options).catch(() => { throw apiError(connectionMessage, 0); });
+    const data = await response.json().catch(() => null);
     if (!response.ok) {
-      const error = new Error(data.error || "Yêu cầu chưa hoàn tất.");
-      error.status = response.status;
-      throw error;
+      throw apiError(data?.error || "Yêu cầu chưa hoàn tất.", response.status);
     }
+    if (data === null) throw apiError(connectionMessage, 502);
     return data;
   }
 
@@ -186,19 +191,27 @@ export const dashboardScript = String.raw`(function startDashboard() {
       row.classList.add("is-expanded");
       trigger.setAttribute("aria-expanded", "true");
       extras.hidden = false;
-      panel.replaceChildren(element("p", "Đang tải cấu hình…", "hint"));
-      panel.setAttribute("aria-busy", "true");
-      try {
-        const detail = await api(sitePath(site.domain));
-        if (openWebsiteRow === entry) {
+      const load = async () => {
+        entry.retry = undefined;
+        panel.replaceChildren(element("p", "Đang tải cấu hình…", "hint"));
+        panel.setAttribute("aria-busy", "true");
+        try {
+          const detail = await api(sitePath(site.domain));
+          if (openWebsiteRow !== entry) return;
           renderWebsiteVersion(version, detail.version);
           panel.replaceChildren(websiteQuickActions(detail, version));
+        } catch (error) {
+          if (openWebsiteRow !== entry) return;
+          panel.replaceChildren(element("p", error.message, "feedback"));
+          if (connectionErrorStatus(error)) {
+            entry.retry = load;
+            panel.append(action("Thử lại", load));
+          }
+        } finally {
+          if (openWebsiteRow === entry) panel.removeAttribute("aria-busy");
         }
-      } catch (error) {
-        if (openWebsiteRow === entry) panel.replaceChildren(element("p", error.message, "feedback"));
-      } finally {
-        if (openWebsiteRow === entry) panel.removeAttribute("aria-busy");
-      }
+      };
+      await load();
     });
 
     row.append(cell("Tên miền", trigger), cell("Trạng thái", element("span", status[0], "status " + status[1])),
@@ -826,6 +839,54 @@ export const dashboardScript = String.raw`(function startDashboard() {
     } });
   }
 
+  let tabRequest = 0;
+  let tabNeedsRetry = false;
+
+  async function loadTab(tab) {
+    const request = ++tabRequest;
+    byId("retry-tab").disabled = true;
+    try {
+      if (tab === "accounts") await showAccounts();
+      else if (tab === "backups") await showBackupSites();
+      else if (tab === "settings") {
+        if (state.user.role === "admin") await Promise.all([showRecorders(), showSFUs()]);
+      }
+      else await showSites();
+      if (request === tabRequest) {
+        tabNeedsRetry = false;
+        byId("tab-connection").hidden = true;
+      }
+    } catch (error) {
+      let failure = error;
+      if (error.status === 403) {
+        try { await api("/v1/admin/session/me"); }
+        catch (sessionError) { failure = sessionError; }
+      }
+      if (request !== tabRequest) return;
+      if (failure.status === 401) {
+        state.user = null;
+        document.body.classList.remove("dashboard-ready");
+        byId("header-actions").hidden = true;
+        byId("nav").hidden = true;
+        byId(tab).hidden = true;
+        byId("tab-connection").hidden = true;
+        tabNeedsRetry = false;
+        byId("sign-in").hidden = false;
+        say("login-feedback", "Phiên đã hết hạn. Vui lòng đăng nhập lại.");
+      } else if (connectionErrorStatus(failure)) {
+        tabNeedsRetry = true;
+        byId("tab-connection").hidden = false;
+        say("tab-connection-feedback", connectionMessage);
+      } else {
+        tabNeedsRetry = false;
+        byId("tab-connection").hidden = true;
+        say("main-feedback", failure.message);
+      }
+    } finally {
+      if (request === tabRequest) byId("retry-tab").disabled = false;
+    }
+  }
+
   async function showTab(tab) {
     state.tab = tab;
     byId("header-actions").open = false;
@@ -834,17 +895,15 @@ export const dashboardScript = String.raw`(function startDashboard() {
       byId(section + "-tab").setAttribute("aria-current", section === tab ? "page" : "false");
     }
     say("main-feedback");
-    if (tab === "accounts") await showAccounts();
-    else if (tab === "backups") await showBackupSites();
-    else if (tab === "settings") {
-      if (state.user.role === "admin") await Promise.all([showRecorders(), showSFUs()]);
-    }
-    else await showSites();
+    byId("tab-connection").hidden = true;
+    tabNeedsRetry = false;
+    await loadTab(tab);
   }
 
   async function signedIn(user) {
     state.user = user;
     document.body.classList.toggle("dashboard-ready", !user.mustChange);
+    byId("session-check").hidden = true;
     byId("first-setup").hidden = true;
     byId("sign-in").hidden = true;
     byId("header-actions").hidden = false;
@@ -933,10 +992,50 @@ export const dashboardScript = String.raw`(function startDashboard() {
       button.disabled = false;
     }
   });
-  api("/v1/admin/session/me").then(signedIn).catch(async () => {
-    const { available } = await api("/v1/admin/setup").catch(() => ({ available: false }));
-    byId("first-setup").hidden = !available;
-    byId("sign-in").hidden = available;
+  let checkingSession = false;
+  let sessionNeedsRetry = false;
+  async function checkSession() {
+    if (checkingSession || state.user) return;
+    checkingSession = true;
+    const retry = byId("retry-session");
+    retry.disabled = true;
+    try {
+      const user = await api("/v1/admin/session/me").catch(error => {
+        if (error.status === 401) return null;
+        throw error;
+      });
+      if (user) {
+        sessionNeedsRetry = false;
+        await signedIn(user);
+      } else {
+        const { available } = await api("/v1/admin/setup");
+        sessionNeedsRetry = false;
+        byId("session-check").hidden = true;
+        byId("first-setup").hidden = !available;
+        byId("sign-in").hidden = available;
+      }
+    } catch (error) {
+      sessionNeedsRetry = true;
+      retry.hidden = false;
+      say("session-feedback", connectionErrorStatus(error) ? connectionMessage : error.message);
+    } finally {
+      checkingSession = false;
+      retry.disabled = false;
+    }
+  }
+  const restoreConnection = () => {
+    if (!navigator.onLine) return;
+    if (sessionNeedsRetry) void checkSession();
+    if (tabNeedsRetry && !editor.open && !byId("retry-tab").disabled) void loadTab(state.tab);
+    else if (state.user && state.tab === "websites" && !editor.open) void openWebsiteRow?.retry?.();
+  };
+  bind("retry-session", checkSession);
+  bind("retry-tab", () => loadTab(state.tab));
+  window.addEventListener("online", restoreConnection);
+  window.addEventListener("pageshow", restoreConnection);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") restoreConnection();
   });
+  void checkSession().then(() => { if (sessionNeedsRetry || tabNeedsRetry) setTimeout(restoreConnection, 2500); });
 })();
 `;

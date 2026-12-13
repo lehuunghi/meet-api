@@ -31,6 +31,11 @@ const html = `<!doctype html>
   </details>
 </header>
 <main>
+  <section id="session-check" class="login" aria-labelledby="session-check-title">
+    <h1 id="session-check-title">Kết nối quản trị</h1>
+    <p id="session-feedback" class="feedback" role="status">Đang kiểm tra phiên đăng nhập…</p>
+    <button type="button" id="retry-session" class="primary" hidden>Thử lại</button>
+  </section>
   <section id="first-setup" class="login" hidden aria-labelledby="first-setup-title">
     <h1 id="first-setup-title">Tạo quản trị viên đầu tiên</h1>
     <form id="setup-form">
@@ -50,6 +55,10 @@ const html = `<!doctype html>
       <button class="primary">Đăng nhập</button>
     </form>
   </section>
+  <div id="tab-connection" class="actions" hidden>
+    <p id="tab-connection-feedback" class="feedback" role="status"></p>
+    <button type="button" id="retry-tab">Tải lại dữ liệu</button>
+  </div>
   <section id="websites" hidden>
     <div class="section-head">
       <h1>Website</h1>
