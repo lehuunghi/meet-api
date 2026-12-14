@@ -4,6 +4,8 @@ import { siteSFUs } from "./site-config.mjs";
 import { clearCheck, nowSeconds, probeConnection, storeCheck } from "./resource-checks.mjs";
 
 const interval = 86400;
+const freshReport = 600;
+const recentActivity = 900;
 const appPattern = /^(?!pending-)[a-zA-Z0-9_-]{1,128}$/;
 const month = () => new Date().toISOString().slice(0, 7);
 const registryQuery = `WITH inventory AS (SELECT app_id FROM sfu_registry UNION SELECT app_id FROM site_sfu_apps WHERE app_id NOT LIKE 'pending-%')
@@ -68,7 +70,7 @@ export async function manageSFUs(request, env, path, person, outbound) {
     const q = (params.get("q") ?? "").trim().toLowerCase().slice(0, 253);
     const { results } = await env.DB.prepare(registryQuery + ` WHERE inventory.app_id > ? AND
       (instr(lower(COALESCE(r.name, inventory.app_id)), ?) > 0 OR instr(lower(inventory.app_id), ?) > 0 OR instr(s.domain, ?) > 0)
-      ORDER BY inventory.app_id LIMIT 101`).bind(month(), nowSeconds() - 600, after, q, q, q).all();
+      ORDER BY inventory.app_id LIMIT 101`).bind(month(), nowSeconds() - freshReport, after, q, q, q).all();
     return json({ items: results.slice(0, 100), next: results.length > 100 ? results[99].appId : null });
   }
   if (extra || !appPattern.test(appId ?? "")) return error(404, "Không tìm thấy SFU.");
@@ -79,7 +81,53 @@ export async function manageSFUs(request, env, path, person, outbound) {
   if (operation) return error(404, "Không tìm thấy chức năng.");
   if (request.method === "DELETE") return deleteSFU(env, appId);
   if (request.method !== "PUT") return error(405, "Thao tác không hợp lệ.");
-  return updateSFU(request, env, appId);
+  return updateSFU(request, env, appId, outbound);
+}
+
+function affectedApps(site, pool, appId, removing) {
+  // Older clients use a different internal ID for the first provider in the list.
+  return removing && site.app_id === appId ? pool.map(provider => provider.appId) : [appId];
+}
+
+async function activityConflict(env, site, apps) {
+  if (!apps.length) return null;
+  const { results } = await env.DB.prepare(`SELECT m.active_rooms, m.reported_at
+    FROM json_each(?) a LEFT JOIN sfu_site_metrics m ON m.app_id = a.value AND m.site_id = ?`)
+    .bind(JSON.stringify(apps), site.id).all();
+  const now = nowSeconds();
+  if (results.some(report => report.active_rooms > 0 && report.reported_at >= now - recentActivity)) {
+    return error(409, "Còn lớp hoặc phòng chờ đang dùng SFU bị ảnh hưởng. Hãy kết thúc lớp và chờ website cập nhật số lớp.");
+  }
+  if (site.enabled && site.credential_hash &&
+      results.some(report => !report.reported_at || report.reported_at < now - freshReport)) {
+    return error(409, "Chưa có báo cáo số lớp mới từ " + site.domain + ". Hãy kiểm tra kết nối website rồi thử lại.");
+  }
+  return null;
+}
+
+async function changeSiteSFUs(env, site, config, pool, key, apps, replacement) {
+  config.sfus = pool;
+  config.appSecret = pool[0]?.appSecret ?? null;
+  const sealed = await seal(config, site.id, key);
+  const sql = `UPDATE sites SET sealed_config = ?, app_id = ?, sfu_app_ids = ?, revision = revision + 1
+    WHERE id = ? AND revision = ? AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = sites.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) a LEFT JOIN sfu_site_metrics m ON m.app_id = a.value AND m.site_id = sites.id
+      WHERE (m.active_rooms > 0 AND m.reported_at >= ?)
+        OR (sites.enabled = 1 AND sites.credential_hash IS NOT NULL AND COALESCE(m.reported_at, 0) < ?)
+    )
+    AND (? IS NULL OR (NOT EXISTS (SELECT 1 FROM sfu_registry WHERE app_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM site_sfu_apps WHERE app_id = ?)))
+    AND (? IS NULL OR EXISTS (SELECT 1 FROM sfu_registry r WHERE r.app_id = ? AND r.parked_secret IS ?
+      AND NOT EXISTS (SELECT 1 FROM site_sfu_apps WHERE app_id = r.app_id)))`;
+  const now = nowSeconds();
+  const newId = replacement?.newId ?? null;
+  const parked = replacement?.parked;
+  const statement = env.DB.prepare(sql).bind(sealed, pool[0]?.appId ?? "pending-" + site.id,
+    JSON.stringify(pool.map(provider => provider.appId)), site.id, site.revision,
+    JSON.stringify(apps), now - recentActivity, now - freshReport, newId, newId, newId,
+    parked?.app_id ?? null, parked?.app_id ?? null, parked?.parked_secret ?? null);
+  return { statement, guard: "EXISTS (SELECT 1 FROM sites WHERE id = ? AND sealed_config = ?)", args: [site.id, sealed] };
 }
 
 async function deleteSFU(env, appId) {
@@ -91,40 +139,43 @@ async function deleteSFU(env, appId) {
     if (removed.meta.changes) await clearCheck(env, "sfu", appId).run();
     return removed.meta.changes ? json({ deleted: true }) : error(409, "SFU không còn hoặc vừa được cấp cho website.");
   }
-  if (site.enabled) return error(409, "Kết thúc lớp và tạm dừng Live của " + site.domain + " trước khi xóa SFU.");
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const config = await unseal(site.sealed_config, site.id, key);
-  const pool = siteSFUs(site, config).filter(provider => provider.appId !== appId);
-  config.sfus = pool;
-  config.appSecret = pool[0]?.appSecret ?? null;
-  const sealed = await seal(config, site.id, key);
+  const pool = siteSFUs(site, config);
+  const apps = affectedApps(site, pool, appId, true);
+  const conflict = await activityConflict(env, site, apps);
+  if (conflict) return conflict;
+  const change = await changeSiteSFUs(env, site, config, pool.filter(provider => provider.appId !== appId), key, apps);
   const [changed] = await env.DB.batch([
-    env.DB.prepare(`UPDATE sites SET sealed_config = ?, app_id = ?, sfu_app_ids = ?, revision = revision + 1
-      WHERE id = ? AND revision = ? AND enabled = 0 AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)
-      AND NOT EXISTS (SELECT 1 FROM sfu_site_metrics WHERE site_id = ? AND active_rooms > 0 AND reported_at > ?)`)
-      .bind(sealed, pool[0]?.appId ?? "pending-" + site.id, JSON.stringify(pool.map(provider => provider.appId)),
-        site.id, site.revision, site.id, site.id, nowSeconds() - 900),
-    env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ? AND EXISTS
-      (SELECT 1 FROM sites WHERE id = ? AND sealed_config = ?)`).bind(appId, site.id, sealed),
+    change.statement,
+    env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ? AND ${change.guard}`).bind(appId, ...change.args),
+    env.DB.prepare(`DELETE FROM resource_checks WHERE kind = 'sfu' AND resource_id = ? AND ${change.guard}`).bind(appId, ...change.args),
   ]);
-  if (!changed.meta.changes) return error(409, "SFU còn lớp hoạt động hoặc website vừa thay đổi. Kiểm tra trước khi thử lại.");
-  await clearCheck(env, "sfu", appId).run();
+  if (!changed.meta.changes) return (await activityConflict(env, site, apps)) ?? error(409, "Website vừa thay đổi. Hãy thử lại.");
   return json({ deleted: true });
 }
 
-async function updateSFU(request, env, appId) {
-  const { name, appSecret, domain, weight, enabled, monthlyLimitGB, maxRooms } = await jsonBody(request, 4096);
-  if (typeof name !== "string" || !name.trim() || name.length > 100 || typeof appSecret !== "string" ||
+async function updateSFU(request, env, appId, outbound) {
+  const { appId: newId = appId, name, appSecret, domain, weight, enabled, monthlyLimitGB, maxRooms } = await jsonBody(request, 4096);
+  if (typeof newId !== "string" || !appPattern.test(newId) ||
+      typeof name !== "string" || !name.trim() || name.length > 100 || typeof appSecret !== "string" ||
       appSecret.length > 1024 || /[\s\x00-\x1f]/.test(appSecret) || typeof domain !== "string" ||
       (domain && domain !== normalizeDomain(domain)) || !Number.isInteger(weight) || weight < 1 || weight > 100 ||
       typeof enabled !== "boolean" || !Number.isInteger(monthlyLimitGB) || monthlyLimitGB < 1 || monthlyLimitGB > 1000000 ||
       !Number.isInteger(maxRooms) || maxRooms < 0 || maxRooms > 10000) return error(400, "Kiểm tra dữ liệu SFU.");
   const [oldSite, registered] = await Promise.all([owner(env, appId),
     env.DB.prepare("SELECT * FROM sfu_registry WHERE app_id = ?").bind(appId).first()]);
+  const replacing = newId !== appId;
+  if (replacing) {
+    if (!oldSite && !registered) return error(404, "Không tìm thấy SFU cần đổi App ID.");
+    if (!appSecret) return error(400, "Nhập App Secret của App ID mới.");
+    const [assigned, registeredNew] = await Promise.all([owner(env, newId),
+      env.DB.prepare("SELECT app_id FROM sfu_registry WHERE app_id = ?").bind(newId).first()]);
+    if (assigned || registeredNew) return error(409, "App ID mới đã có trong Meet API.");
+  }
   if (oldSite && domain && domain !== oldSite.domain) return error(409, "Gỡ SFU khỏi website cũ trước khi cấp cho website khác.");
   const target = domain ? oldSite ?? await env.DB.prepare("SELECT * FROM sites WHERE domain = ?").bind(domain).first() : null;
   if (domain && !target) return error(404, "Không tìm thấy website.");
-  if (oldSite?.enabled && (!target || appSecret)) return error(409, "Kết thúc lớp và tạm dừng Live trước khi gỡ SFU hoặc thay khóa.");
   const site = oldSite ?? target;
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const old = await storedProvider(env, appId, oldSite, registered, key);
@@ -134,43 +185,70 @@ async function updateSFU(request, env, appId) {
   if (target && lastDomain && target.domain !== lastDomain && secret === old?.appSecret) {
     return error(409, "Đổi App Secret trên Cloudflare và nhập khóa mới trước khi chuyển sang website khác.");
   }
-  const provider = { appId, appSecret: secret, weight, enabled, monthlyLimitGB, maxRooms };
+  const provider = { appId: newId, appSecret: secret, weight, enabled, monthlyLimitGB, maxRooms };
   const parked = target ? null : await seal({ ...provider,
-    ...(lastDomain && (oldSite || secret === old?.appSecret) ? { lastDomain } : {}) }, "sfu:" + appId, key);
-  let changed = null;
-  let guard = "1 = 1";
-  let args = [];
+    ...(!replacing && lastDomain && (oldSite || secret === old?.appSecret) ? { lastDomain } : {}) }, "sfu:" + newId, key);
+  let change;
+  let apps = [];
   if (site) {
     const config = await unseal(site.sealed_config, site.id, key);
     const pool = siteSFUs(site, config);
     const next = !target ? pool.filter(entry => entry.appId !== appId) :
       oldSite ? pool.map(entry => entry.appId === appId ? provider : entry) : [...pool, provider];
     if (next.length > 12) return error(409, "Website đã có tối đa 12 ứng dụng SFU.");
-    config.sfus = next;
-    config.appSecret = next[0]?.appSecret ?? null;
-    const sealed = await seal(config, site.id, key);
-    changed = env.DB.prepare(`UPDATE sites SET sealed_config = ?, app_id = ?, sfu_app_ids = ?, revision = revision + 1
-      WHERE id = ? AND revision = ? AND NOT EXISTS (SELECT 1 FROM site_deletions WHERE site_id = ?)`)
-      .bind(sealed, next[0]?.appId ?? "pending-" + site.id, JSON.stringify(next.map(entry => entry.appId)), site.id, site.revision, site.id);
-    guard = "EXISTS (SELECT 1 FROM sites WHERE id = ? AND sealed_config = ?)";
-    args = [site.id, sealed];
+    if (oldSite && (!target || replacing || secret !== old?.appSecret)) {
+      apps = affectedApps(site, pool, appId, !target);
+      const conflict = await activityConflict(env, site, apps);
+      if (conflict) return conflict;
+    }
+    change = await changeSiteSFUs(env, site, config, next, key, apps,
+      replacing ? { newId, parked: oldSite ? null : registered } : null);
+  }
+  // A same-ID settings edit need not open a test session.
+  if (replacing) {
+    const result = await probeConnection(outbound, `https://rtc.live.cloudflare.com/v1/apps/${newId}/sessions/new`,
+      secret, {}, response => response?.sessionId && !response.errorCode ? {} : null);
+    if (result.state !== "online") return error(result.state === "retry" ? 503 : 400,
+      "Chưa kết nối được App ID mới với App Secret đã nhập" + (result.httpStatus ? " (HTTP " + result.httpStatus + ")." : "."));
   }
   try {
-    const save = env.DB.prepare(`INSERT INTO sfu_registry(app_id, name, parked_secret, weight, enabled, monthly_gb, room_limit)
-      SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${guard}
-      ON CONFLICT(app_id) DO UPDATE SET name = excluded.name, parked_secret = excluded.parked_secret,
-        weight = excluded.weight, enabled = excluded.enabled, monthly_gb = excluded.monthly_gb, room_limit = excluded.room_limit`)
-      .bind(appId, name.trim(), parked, weight, Number(enabled), monthlyLimitGB, maxRooms, ...args);
-    if (changed) {
-      const [result] = await env.DB.batch([changed, save]);
-      if (!result.meta.changes) return error(409, "Website vừa thay đổi. Hãy thử lại.");
-    } else await save.run();
+    if (replacing && !site) {
+      const rename = env.DB.prepare(`UPDATE sfu_registry SET app_id = ?, name = ?, parked_secret = ?,
+        weight = ?, enabled = ?, monthly_gb = ?, room_limit = ?
+        WHERE app_id = ? AND parked_secret IS ?
+        AND NOT EXISTS (SELECT 1 FROM site_sfu_apps WHERE app_id IN (?, ?))
+        AND NOT EXISTS (SELECT 1 FROM sfu_registry WHERE app_id = ?)`)
+        .bind(newId, name.trim(), parked, weight, Number(enabled), monthlyLimitGB, maxRooms, appId,
+          registered.parked_secret, appId, newId, newId);
+      const [changed] = await env.DB.batch([rename, env.DB.prepare(`DELETE FROM resource_checks
+        WHERE kind = 'sfu' AND resource_id IN (?, ?) AND EXISTS
+        (SELECT 1 FROM sfu_registry WHERE app_id = ? AND parked_secret = ?)`)
+        .bind(appId, newId, newId, parked)]);
+      if (!changed.meta.changes) return error(409, "SFU hoặc App ID mới vừa thay đổi. Hãy tải lại danh sách.");
+    } else {
+      const { guard = "NOT EXISTS (SELECT 1 FROM site_sfu_apps WHERE app_id = ?)", args = [appId] } = change ?? {};
+      const save = env.DB.prepare(`INSERT INTO sfu_registry(app_id, name, parked_secret, weight, enabled, monthly_gb, room_limit)
+        SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${guard}
+        ON CONFLICT(app_id) DO UPDATE SET name = excluded.name, parked_secret = excluded.parked_secret,
+          weight = excluded.weight, enabled = excluded.enabled, monthly_gb = excluded.monthly_gb, room_limit = excluded.room_limit`)
+        .bind(newId, name.trim(), parked, weight, Number(enabled), monthlyLimitGB, maxRooms, ...args);
+      if (change) {
+        const statements = [change.statement, save];
+        if (replacing) statements.push(env.DB.prepare(`DELETE FROM sfu_registry WHERE app_id = ? AND ${guard}`).bind(appId, ...args));
+        if (appSecret) statements.push(env.DB.prepare(`DELETE FROM resource_checks
+          WHERE kind = 'sfu' AND resource_id IN (?, ?) AND ${guard}`).bind(appId, newId, ...args));
+        const [result] = await env.DB.batch(statements);
+        if (!result.meta.changes) return (await activityConflict(env, site, apps)) ?? error(409, "Website hoặc SFU vừa thay đổi. Hãy thử lại.");
+      } else {
+        if (!(await save.run()).meta.changes) return error(409, "SFU vừa được cấp cho website. Hãy tải lại danh sách.");
+        if (appSecret) await clearCheck(env, "sfu", appId).run();
+      }
+    }
   } catch (cause) {
     if (String(cause).includes("UNIQUE constraint")) return error(409, "Ứng dụng đang được cấp cho website khác.");
     throw cause;
   }
-  if (appSecret) await clearCheck(env, "sfu", appId).run();
-  return json({ appId, domain });
+  return json({ appId: newId, domain });
 }
 
 export async function readSiteMetrics(request, env, site) {
@@ -181,11 +259,12 @@ export async function readSiteMetrics(request, env, site) {
   const { results } = await env.DB.prepare("SELECT app_id FROM site_sfu_apps WHERE site_id = ?").bind(site.id).all();
   const seen = nowSeconds();
   if (results.length) await env.DB.batch(results.map(({ app_id }) => env.DB.prepare(`INSERT INTO sfu_site_metrics
-    (site_id, app_id, month, used_bytes, active_rooms, reported_at) VALUES (?, ?, ?, ?, ?, ?)
+    (site_id, app_id, month, used_bytes, active_rooms, reported_at)
+    SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM site_sfu_apps WHERE site_id = ? AND app_id = ?)
     ON CONFLICT(site_id, app_id) DO UPDATE SET month = excluded.month,
       used_bytes = CASE WHEN month = excluded.month THEN MAX(used_bytes, excluded.used_bytes) ELSE excluded.used_bytes END,
       active_rooms = excluded.active_rooms, reported_at = excluded.reported_at`).bind(site.id, app_id, period,
-    Object.hasOwn(usage, app_id) ? usage[app_id] : 0, Object.hasOwn(active, app_id) ? active[app_id] : 0, seen)));
+    Object.hasOwn(usage, app_id) ? usage[app_id] : 0, Object.hasOwn(active, app_id) ? active[app_id] : 0, seen, site.id, app_id)));
   return json({ ok: true });
 }
 

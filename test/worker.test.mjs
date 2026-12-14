@@ -526,6 +526,10 @@ test("SFU registry assigns an application to one website, drains it after a fail
   assert.equal((await worker.call(registry, "DELETE", adminToken)).status, 409);
   assert.equal((await save("")).status, 409);
   await worker.admin(current, { enabled: false });
+  assert.equal((await save("")).status, 409);
+  assert.equal((await worker.call("/v1/sfu-metrics", "POST", token, {
+    month: new Date().toISOString().slice(0, 7), usage: {}, active: {},
+  }, id)).status, 200);
   assert.equal((await save("")).status, 200);
   assert.equal((await config()).sfus.length, 0);
   assert.equal((await save(next)).status, 409);
@@ -600,19 +604,87 @@ test("native recorder pairing and rotating policies are scoped to the connected 
   assert.deepEqual((await config(token, id)).nativeRecorders, []);
 });
 
-test("SFU can be deleted directly from settings after its website is paused", async t => {
+test("SFU deletion requires a fresh idle report from an enabled connected website", async t => {
   const worker = createTestWorker();
   t.after(() => worker.sqlite.close());
   const domain = "school1.edu.vn";
-  await worker.admin(domain, { appId: "old-app", appSecret: providerSecret });
+  const { id } = await (await worker.admin(domain, { appId: "old-app", appSecret: providerSecret })).json();
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(domain, token)).status, 200);
   const path = "/v1/admin/sfus/old-app";
+  const report = active => worker.call("/v1/sfu-metrics", "POST", token, {
+    month: new Date().toISOString().slice(0, 7), usage: {}, active,
+  }, id);
   assert.equal((await worker.call(path, "DELETE", adminToken)).status, 409);
-  await worker.admin(domain, { enabled: false });
+  assert.equal((await report({ "old-app": 1 })).status, 200);
+  assert.match((await (await worker.call(path, "DELETE", adminToken)).json()).error, /Còn lớp/);
+  assert.equal((await report({})).status, 200);
+  worker.sqlite.exec("UPDATE sfu_site_metrics SET reported_at = reported_at - 601");
+  assert.match((await (await worker.call(path, "DELETE", adminToken)).json()).error, /Chưa có báo cáo/);
+  assert.equal((await report({})).status, 200);
   assert.equal((await worker.call(path, "DELETE", adminToken)).status, 200);
   const list = (await (await worker.call("/v1/admin/sfus", "GET", adminToken)).json()).items;
   assert.deepEqual(list, []);
   const settings = await (await worker.call("/v1/admin/sites/" + domain, "GET", adminToken)).json();
   assert.deepEqual(settings.sfus, []);
+  assert.equal(settings.enabled, true);
+  assert.equal(settings.connected, true);
+});
+
+test("changing an idle SFU App ID keeps its website assignment and verifies the new credential", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const root = "/v1/admin/sfus";
+  const save = (from, appId, appSecret, target = domain) => worker.call(root + "/" + from, "PUT", adminToken,
+    { appId, appSecret, domain: target, enabled: true, name: "Live", weight: 3, maxRooms: 2, monthlyLimitGB: 100 });
+  const { id } = await (await worker.admin(domain, { sfus: [
+    { appId: "old-app", appSecret: providerSecret }, { appId: "backup-app", appSecret: providerSecret },
+  ] })).json();
+  worker.setProof(await hash(token));
+  assert.equal((await worker.enroll(domain, token)).status, 200);
+  const report = active => worker.call("/v1/sfu-metrics", "POST", token, {
+    month: new Date().toISOString().slice(0, 7), usage: {}, active,
+  }, id);
+  assert.equal((await save("old-app", "new-app", "")).status, 400);
+  assert.equal((await save("old-app", "backup-app", providerSecret)).status, 409);
+  assert.equal((await report({ "old-app": 1 })).status, 200);
+  assert.equal((await save("old-app", "new-app", providerSecret)).status, 409);
+  assert.equal((await report({ "backup-app": 1 })).status, 200);
+  assert.equal((await worker.call(root + "/old-app", "DELETE", adminToken)).status, 409);
+  worker.setSFUStatus(403);
+  assert.equal((await save("old-app", "new-app", providerSecret)).status, 400);
+  const read = async () => (await worker.call("/v1/config", "GET", token, undefined, id, { "X-Meet-Config": "local-v1" })).json();
+  assert.deepEqual((await read()).sfus.map(provider => provider.appId), ["old-app", "backup-app"]);
+  worker.setSFUStatus(200);
+  const batch = worker.env.DB.batch;
+  worker.env.DB.batch = async statements => {
+    worker.env.DB.batch = batch;
+    worker.sqlite.prepare("UPDATE sfu_site_metrics SET active_rooms = 1 WHERE app_id = ?").run("old-app");
+    return batch(statements);
+  };
+  assert.equal((await save("old-app", "new-app", providerSecret)).status, 409);
+  assert.deepEqual((await read()).sfus.map(provider => provider.appId), ["old-app", "backup-app"]);
+  assert.equal((await report({ "backup-app": 1 })).status, 200);
+  assert.equal((await save("old-app", "new-app", providerSecret)).status, 200);
+  assert.ok(worker.calls.some(call => call.url.endsWith("/new-app/sessions/new")));
+  const config = await read();
+  assert.equal(config.liveEnabled, true);
+  assert.deepEqual(config.sfus.map(provider => provider.appId), ["new-app", "backup-app"]);
+  assert.deepEqual(config.sfus[0], { appId: "new-app", appSecret: providerSecret, weight: 3,
+    enabled: true, monthlyLimitGB: 100, maxRooms: 2 });
+  const { items } = await (await worker.call(root, "GET", adminToken)).json();
+  assert.deepEqual(items.map(sfu => sfu.appId), ["backup-app", "new-app"]);
+  assert.ok(!JSON.stringify(items).includes(providerSecret));
+  assert.equal((await save("old-app", "another-app", providerSecret)).status, 404);
+
+  assert.equal((await save("parked", "parked", providerSecret, "")).status, 200);
+  assert.equal((await save("parked", "parked-new", providerSecret, "")).status, 200);
+  assert.equal((await save("parked-new", "parked-new", "", domain)).status, 200);
+  assert.ok((await read()).sfus.some(provider => provider.appId === "parked-new" && provider.appSecret === providerSecret));
+  assert.equal((await save("unassigned", "unassigned", providerSecret, "")).status, 200);
+  assert.equal((await save("unassigned", "assigned-new", providerSecret)).status, 200);
+  assert.ok((await read()).sfus.some(provider => provider.appId === "assigned-new"));
 });
 
 test("recorder distribution applies only to the selected websites and guards against stale edits", async t => {

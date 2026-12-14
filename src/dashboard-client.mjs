@@ -375,9 +375,11 @@ export const dashboardScript = String.raw`(function startDashboard() {
       }));
       operations.append(action("Xóa", async () => {
         const target = sfu.domain ? " và gỡ khỏi " + sfu.domain : "";
-        if (!window.confirm("Xóa SFU " + sfu.name + " khỏi Meet API" + target + "?")) return;
+        const note = sfu.domain ? " Nếu đây là SFU cuối cùng, website cần gán SFU khác để mở lớp Live mới." : "";
+        if (!window.confirm("Xóa SFU " + sfu.name + " khỏi Meet API" + target + "?" + note)) return;
         await api(path, "DELETE");
         await showSFUs();
+        say("main-feedback", "Đã xóa ứng dụng " + sfu.name + " khỏi Meet API.", true);
       }));
       row.append(cell("Ứng dụng", identity), cell("Website", sfu.domain || "Chưa gán"), cell("Kết nối", status),
         cell("Lớp", (sfu.activeRooms ?? "—") + " / " + (sfu.roomLimit || "không giới hạn")),
@@ -415,19 +417,26 @@ export const dashboardScript = String.raw`(function startDashboard() {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => updateSites(input.value).catch(error => say("dialog-feedback", error.message)), 200);
     });
+    const appIdField = field("App ID", "appId", { value: sfu.appId || "", required: true, pattern: "[A-Za-z0-9_\\-]{1,128}" });
+    const secretField = field("App Secret", "appSecret", { type: "password", required: !sfu.appId, autocomplete: "off" });
+    const appIdInput = appIdField.querySelector("input");
+    const secretInput = secretField.querySelector("input");
+    appIdInput.addEventListener("input", () => {
+      secretInput.required = !sfu.appId || appIdInput.value.trim() !== sfu.appId;
+    });
     openEditor(sfu.appId ? "Cloudflare SFU · " + sfu.name : "Thêm Cloudflare SFU", [
       grid(field("Tên hiển thị", "name", { value: sfu.name || "", required: true, maxLength: 100 }),
-        field("App ID", "appId", { value: sfu.appId || "", readOnly: !!sfu.appId, required: true, pattern: "[A-Za-z0-9_\\-]{1,128}" }),
-        field("App Secret", "appSecret", { type: "password", required: !sfu.appId, autocomplete: "off" }), siteField), options,
+        appIdField, secretField, siteField), options,
       grid(field("Giới hạn lớp đồng thời", "maxRooms", { type: "number", min: 0, max: 10000, value: sfu.roomLimit ?? 0, required: true }),
         field("Hạn mức GB/tháng", "monthlyLimitGB", { type: "number", min: 1, max: 1000000, value: sfu.monthlyLimitGB ?? 1000, required: true }),
         field("Trọng số", "weight", { type: "number", min: 1, max: 100, value: sfu.weight ?? 1, required: true }),
         field("Nhận lớp mới", "enabled", { type: "checkbox", checked: sfu.enabled !== 0 })),
-      element("p", "Giới hạn lớp bằng 0 là không giới hạn. Dừng phân lớp mới ở 85% hạn mức lưu lượng ước tính. Muốn gỡ khỏi website, kết thúc lớp, tạm dừng Live và xóa tên miền trong ô Website được cấp.", "hint"),
+      element("p", "Khi đổi App ID, nhập App Secret của ứng dụng mới. Để gỡ SFU khỏi website, để trống ô Website được cấp.", "hint"),
+      element("p", "Giới hạn lớp bằng 0 là không giới hạn. Dừng phân lớp mới ở 85% hạn mức lưu lượng ước tính.", "hint"),
     ], { label: "Lưu ứng dụng", async run(data) {
       const appId = data.get("appId").trim();
-      await api("/v1/admin/sfus/" + encodeURIComponent(appId), "PUT", {
-        name: data.get("name"), domain: data.get("domain").trim().toLowerCase(), appSecret: data.get("appSecret"),
+      await api("/v1/admin/sfus/" + encodeURIComponent(sfu.appId || appId), "PUT", {
+        appId, name: data.get("name"), domain: data.get("domain").trim().toLowerCase(), appSecret: data.get("appSecret"),
         enabled: data.has("enabled"), weight: Number(data.get("weight")),
         monthlyLimitGB: Number(data.get("monthlyLimitGB")), maxRooms: Number(data.get("maxRooms")),
       });
