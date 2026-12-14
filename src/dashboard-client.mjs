@@ -333,16 +333,22 @@ export const dashboardScript = String.raw`(function startDashboard() {
   }
 
   function connectionState(state, checkedAt) {
-    const labels = { online: "Kết nối tốt", offline: "Mất kết nối", retry: "Chờ kiểm tra lại" };
-    const tone = { online: "ok", offline: "off", retry: "warn" };
+    const labels = { online: "Kết nối tốt", offline: "Không kết nối được", retry: "Chưa xác minh được",
+      checking: "Đang kiểm tra…", failed: "Không kiểm tra được" };
+    const tone = { online: "ok", offline: "off" };
     const entry = element("div");
     entry.append(element("span", labels[state] || "Chưa kiểm tra", "status " + (tone[state] || "warn")));
     if (checkedAt) entry.append(element("div", timestamp(checkedAt), "hint"));
     return entry;
   }
 
-  function connectionError(result, message) {
-    return result.httpStatus ? message + " HTTP " + result.httpStatus + "." : message;
+  function sfuCheckFailure({ reason, httpStatus }) {
+    if (reason === "timeout") return "Cloudflare không phản hồi trong 8 giây.";
+    if (reason === "network") return "Meet API chưa liên lạc được với Cloudflare.";
+    if (reason === "invalid_response") return "Cloudflare chưa trả về mã phiên SFU hợp lệ.";
+    if ([400, 401, 403, 404, 422].includes(httpStatus)) return "Cloudflare từ chối yêu cầu SFU (HTTP " + httpStatus + "). Kiểm tra App ID và App Secret.";
+    if (httpStatus === 429) return "Cloudflare giới hạn số yêu cầu (HTTP 429).";
+    return httpStatus ? "Cloudflare trả lỗi HTTP " + httpStatus + "." : "Chưa xác minh được kết nối SFU.";
   }
 
   function emptyRow(columns, message) {
@@ -364,14 +370,25 @@ export const dashboardScript = String.raw`(function startDashboard() {
       const row = element("tr");
       const identity = element("div", sfu.name);
       if (sfu.name !== sfu.appId) identity.append(element("div", sfu.appId, "hint"));
-      const status = connectionState(sfu.state, sfu.checkedAt);
-      if (sfu.enabled === 0) status.append(element("div", "Đã tắt nhận lớp", "hint"));
+      const status = element("div");
+      status.setAttribute("role", "status");
+      function showConnection(state, checkedAt, detail) {
+        status.replaceChildren(connectionState(state, checkedAt));
+        if (detail) status.append(element("div", detail, "hint"));
+        if (sfu.enabled === 0) status.append(element("div", "Đã tắt nhận lớp", "hint"));
+      }
+      showConnection(sfu.state, sfu.checkedAt);
       const limit = sfu.monthlyLimitGB ?? 1000;
       const usage = sfu.usedBytes == null ? "—" : new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(sfu.usedBytes / 1e9);
       const operations = controls(action("Sửa / Gán website", () => editSFU(sfu)), action("Kiểm tra", async () => {
-        const result = await api(path + "/check", "POST", {});
-        await showSFUs();
-        say("main-feedback", result.state === "online" ? "Kết nối SFU thành công." : connectionError(result, "SFU chưa kết nối được."), result.state === "online");
+        showConnection("checking");
+        try {
+          const result = await api(path + "/check", "POST", {});
+          if (result.state === "online") showConnection("online", result.checked_at);
+          else showConnection("offline", result.checked_at, sfuCheckFailure(result));
+        } catch (cause) {
+          showConnection("failed", undefined, cause.message);
+        }
       }));
       operations.append(action("Xóa", async () => {
         const target = sfu.domain ? " và gỡ khỏi " + sfu.domain : "";

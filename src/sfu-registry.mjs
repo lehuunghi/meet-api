@@ -30,19 +30,27 @@ async function storedProvider(env, appId, site, registered, key) {
   if (registered?.parked_secret) return unseal(registered.parked_secret, "sfu:" + appId, key);
 }
 
-async function testSFU(env, appId, outbound) {
+async function probeSFUApp(outbound, appId, secret) {
+  const result = await probeConnection(outbound, `https://rtc.live.cloudflare.com/v1/apps/${appId}/sessions/new`,
+    secret, undefined, data => typeof data?.sessionId === "string" && data.sessionId.trim() && !data.errorCode ? {} : null);
+  return result.reason === "invalid_response" ? { ...result, state: "retry" } : result;
+}
+
+async function testSFU(env, appId, outbound, manual = false) {
   const [site, row] = await Promise.all([owner(env, appId),
     env.DB.prepare("SELECT * FROM sfu_registry WHERE app_id = ?").bind(appId).first()]);
   const key = await installationSecret(env, "SITE_CONFIG_KEY");
   const config = await storedProvider(env, appId, site, row, key);
   if (!config) return null;
-  const result = await probeConnection(outbound, `https://rtc.live.cloudflare.com/v1/apps/${appId}/sessions/new`,
-    config.appSecret, {}, response => response?.sessionId && !response.errorCode ? {} : null);
+  const result = await probeSFUApp(outbound, appId, config.appSecret);
   const currentSite = await owner(env, appId);
   const currentRow = await env.DB.prepare("SELECT * FROM sfu_registry WHERE app_id = ?").bind(appId).first();
   const current = await storedProvider(env, appId, currentSite, currentRow, key);
-  if (current?.appSecret === config.appSecret) return storeCheck(env, "sfu", appId, result);
-  return null;
+  if (current?.appSecret !== config.appSecret) return null;
+  // A transient manual check reports the current attempt without advancing the automatic failure count.
+  if (manual && result.state === "retry") return { ...result, checked_at: nowSeconds() };
+  const saved = await storeCheck(env, "sfu", appId, result);
+  return { ...saved, ...result };
 }
 
 export async function sfuPool(env, site, config) {
@@ -75,7 +83,7 @@ export async function manageSFUs(request, env, path, person, outbound) {
   }
   if (extra || !appPattern.test(appId ?? "")) return error(404, "Không tìm thấy SFU.");
   if (operation === "check" && request.method === "POST") {
-    const result = await testSFU(env, appId, outbound);
+    const result = await testSFU(env, appId, outbound, true);
     return result ? json(result) : error(404, "SFU không còn hoặc vừa thay đổi.");
   }
   if (operation) return error(404, "Không tìm thấy chức năng.");
@@ -206,8 +214,7 @@ async function updateSFU(request, env, appId, outbound) {
   }
   // A same-ID settings edit need not open a test session.
   if (replacing) {
-    const result = await probeConnection(outbound, `https://rtc.live.cloudflare.com/v1/apps/${newId}/sessions/new`,
-      secret, {}, response => response?.sessionId && !response.errorCode ? {} : null);
+    const result = await probeSFUApp(outbound, newId, secret);
     if (result.state !== "online") return error(result.state === "retry" ? 503 : 400,
       "Chưa kết nối được App ID mới với App Secret đã nhập" + (result.httpStatus ? " (HTTP " + result.httpStatus + ")." : "."));
   }

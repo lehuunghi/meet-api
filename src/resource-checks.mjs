@@ -1,14 +1,22 @@
 export const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 export async function probeConnection(outbound, url, secret, payload, validate) {
+  const signal = AbortSignal.timeout(8000);
   try {
-    const response = await outbound(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(8000),
-      headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    const response = await outbound(url, { method: "POST", redirect: "manual", signal,
+      headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
+      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
     if ([401, 403, 404].includes(response.status)) return { state: "offline", httpStatus: response.status };
     if (!response.ok) return { state: "retry", httpStatus: response.status };
-    const result = validate(await response.json());
-    return result ? { state: "online", ...result } : { state: "offline", httpStatus: response.status };
-  } catch { return { state: "retry" }; }
+    const data = await response.json().catch(cause => {
+      if (cause instanceof SyntaxError) return null;
+      throw cause;
+    });
+    const result = validate(data);
+    return result ? { state: "online", ...result } : { state: "offline", reason: "invalid_response", httpStatus: response.status };
+  } catch (cause) {
+    return { state: "retry", reason: signal.aborted || cause?.name === "TimeoutError" ? "timeout" : "network" };
+  }
 }
 
 export async function storeCheck(env, kind, id, result) {

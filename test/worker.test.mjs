@@ -58,6 +58,7 @@ function createTestWorker() {
   let proofStatus = 200;
   let sfuRedirect = false;
   let sfuStatus = 200;
+  let sfuReply;
   const calls = [];
   const outbound = async (url, options) => {
     calls.push({ url, options });
@@ -72,6 +73,7 @@ function createTestWorker() {
     }
     assert.ok(url.startsWith("https://rtc.live.cloudflare.com/v1/apps/"));
     assert.equal(options.headers.Authorization, "Bearer " + providerSecret);
+    if (sfuReply) return sfuReply(url, options);
     if (sfuStatus !== 200) return Response.json({}, { status: sfuStatus });
     if (sfuRedirect) return Response.redirect("https://other.example.org");
     return Response.json({ sessionId: "session1" });
@@ -88,6 +90,7 @@ function createTestWorker() {
   return { sqlite, env, calls, call, admin, enroll,
     setProof(value, status = 200) { proof = value; proofStatus = status; },
     setSFUStatus(status) { sfuStatus = status; },
+    setSFUReply(reply) { sfuReply = reply; },
     redirectSFU() { sfuRedirect = true; },
   };
 }
@@ -534,6 +537,52 @@ test("SFU registry assigns an application to one website, drains it after a fail
   assert.equal((await config()).sfus.length, 0);
   assert.equal((await save(next)).status, 409);
   assert.equal((await save(next, "rotated-key")).status, 200);
+});
+
+test("a manual SFU check makes one bodyless request and reports the current result", async t => {
+  const worker = createTestWorker();
+  t.after(() => worker.sqlite.close());
+  const domain = "school1.edu.vn";
+  const path = "/v1/admin/sfus/alpha/check";
+  await worker.admin(domain, { appId: "alpha", appSecret: providerSecret });
+  const check = async () => {
+    const before = worker.calls.length;
+    const response = await worker.call(path, "POST", adminToken, {});
+    assert.equal(response.status, 200);
+    assert.equal(worker.calls.length, before + 1);
+    const [{ url, options }] = worker.calls.slice(before);
+    assert.equal(url, "https://rtc.live.cloudflare.com/v1/apps/alpha/sessions/new");
+    assert.equal(options.method, "POST");
+    assert.ok(!Object.hasOwn(options, "body"));
+    return response.json();
+  };
+  assert.equal((await check()).state, "online");
+
+  worker.setSFUStatus(503);
+  for (let i = 0; i < 2; i++) {
+    const result = await check();
+    assert.equal(result.state, "retry");
+    assert.equal(result.httpStatus, 503);
+  }
+  const list = async () => (await (await worker.call("/v1/admin/sfus", "GET", adminToken)).json()).items;
+  assert.equal((await list())[0].state, "online");
+
+  worker.setSFUReply(() => { throw new DOMException("timed out", "TimeoutError"); });
+  assert.equal((await check()).reason, "timeout");
+  worker.setSFUReply(() => { throw new TypeError("network failure details"); });
+  assert.equal((await check()).reason, "network");
+  worker.setSFUReply(() => new Response("<html>Error</html>"));
+  assert.equal((await check()).reason, "invalid_response");
+
+  worker.setSFUReply();
+  worker.setSFUStatus(403);
+  const failed = await check();
+  assert.equal(failed.state, "offline");
+  assert.equal(failed.httpStatus, 403);
+  assert.equal((await list())[0].state, "offline");
+  worker.setSFUStatus(200);
+  assert.equal((await check()).state, "online");
+  assert.equal((await list())[0].state, "online");
 });
 
 test("backup schedule runs once on the chosen day and deletion is scoped to the selected bucket", async t => {
