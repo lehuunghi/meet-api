@@ -28,7 +28,9 @@ test("only authenticated local clients receive their own media credentials and c
   const first = await worker.call("/v1/config", "GET", token, undefined, id, headers);
   const tag = first.headers.get("ETag");
   assert.ok(tag);
-  assert.equal((await first.json()).sfus[0].appSecret, providerSecret);
+  const initialSettings = await first.json();
+  assert.equal(initialSettings.sfus[0].appSecret, providerSecret);
+  assert.equal(initialSettings.recording.allowed, false);
   const conditional = { ...headers, "If-None-Match": tag };
   assert.equal((await worker.call("/v1/config", "GET", other, undefined, id, conditional)).status, 401);
   assert.equal((await worker.call("/v1/config", "GET", token, undefined, id, conditional)).status, 304);

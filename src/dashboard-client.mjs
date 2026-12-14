@@ -468,7 +468,7 @@ export const dashboardScript = String.raw`(function startDashboard() {
     const site = await api(sitePath(domain));
     const recording = site.recording;
     const advanced = element("details");
-    const modes = [["none", "Không ghi"], ["browser", "Trình duyệt"], ["cluster", "Máy ghi cục bộ"]];
+    const modes = [["none", "Không cho ghi hình"], ["browser", "Trình duyệt"], ["cluster", "Máy ghi cục bộ"]];
     const legacy = recording.mode === "cloudflare";
     if (legacy) modes.unshift(["", "Đang dùng cấu hình ghi cũ"]);
     advanced.append(element("summary", "Ghi hình và kho video"),

@@ -402,10 +402,11 @@ export async function handle(request, env, outbound = fetch) {
       local ? { appId, appSecret, weight, enabled, monthlyLimitGB, maxRooms } : { appId, weight, enabled });
     const latest = site.requested_version ? await latestRelease(env) : null;
     const live = !!site.enabled && !expired(site);
+    const recording = await resolveRecording(env, site, config.recording, await assignedRecorders(env, site));
     const settings = { id: site.id, domain: site.domain, enabled: live && !!sfus[0]?.enabled,
       liveEnabled: live && siteSFUs(site, config).some(entry => entry.enabled), revision: site.revision,
       appId: site.app_id, sfus, expiresOn: site.expires_on,
-      recording: await resolveRecording(env, site, config.recording, await assignedRecorders(env, site)),
+      recording: { ...recording, allowed: recording.mode !== "none" },
       ...(local ? { allocation: config.allocation ?? { sfuRoundRobin: true, recorderRoundRobin: false },
         nativeRecorders: await nativeRecorderConfig(env, site.id) } : {}),
       backup: (await backupSchedule(env, site)) ? { automatic: false, intervalHours: 24 } : config.backup ?? defaultBackup,

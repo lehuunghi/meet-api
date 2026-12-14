@@ -83,7 +83,7 @@ export function publicRecording(recording = defaultRecording) {
   const { mode, retentionDays, storage, recorder } = recording;
   const recorders = recording.recorders ?? (recorder ? [recorder] : []);
   return {
-    mode, retentionDays, storage: storage && { account: storage.account, bucket: storage.bucket },
+    mode, allowed: mode !== "none", retentionDays, storage: storage && { account: storage.account, bucket: storage.bucket },
     recorder: recorder && { origin: recorder.origin },
     recorders: recorders.map(node => ({ origin: node.origin })),
   };
